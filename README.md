@@ -200,26 +200,32 @@ explicit source-list edits. The MinIO exception continues to use the byte-identi
 community archive [`ghcr.io/netvark/minio`](https://github.com/netvark/minio-docker-build#image-mirrors),
 retaining its original index and amd64, arm64 and ppc64le manifests.
 
-Delivery inspects manifest metadata before any copy:
+Delivery inspects and hash-checks the complete manifest graph, including proofs:
 
 * Ordinary image manifests are copied unchanged to their content tag.
-* Clean multi-platform indexes are retained byte for byte. **Every referenced
-  child manifest/index also receives its own direct content tag**, before the
-  parent is published. An existing outer tag does not hide missing child tags.
-* If an index includes attestations, unknown platforms, OCI-empty configs or
-  other auxiliary artifacts, the enclosing index is omitted. All valid Linux
-  runtime manifests are copied individually under their original hash tags,
-  including additional architectures such as ppc64le. Nested indexes are walked;
-  proof descriptors and Windows entries in this filtered branch are excluded.
-  An original clean nested index is retained only if all its children are tagged.
-  No replacement index is synthesized. Owned tool images follow the same rules.
+* For every missing multi-platform outer tag, first attempt the **complete
+  original index** with `skopeo copy --all --preserve-digests`. Attestation
+  annotations, unknown platforms and OCI-empty configs do not predict whether
+  this ACR instance will accept an index. Never omit it based on those hints.
+* **Every stored child manifest/index, including accepted attachments, also
+  receives its own direct content tag.** The original outer digest and every
+  child tag are verified. An existing outer tag does not hide missing child
+  tags; an interrupted tagging pass is repaired on the next run.
+* Only an explicit destination manifest rejection permits platform fallback.
+  For example, ACR can return `denied: unknown manifest class for
+  application/vnd.oci.empty.v1+json` while writing a manifest. Accepted children
+  still receive direct tags, including attachments copied before the rejection;
+  valid Linux runtime manifests must be available. Nested indexes are retained
+  only when all their children have direct tags. No replacement index is made.
+  Authentication, source-read, network and throttling errors never masquerade as
+  compatibility fallback. All owned tool images follow this same policy.
 
 This applies the strict requirement that each stored image manifest/index has
 its own directly addressable tag. Config/layer blobs are referenced by their
-image manifests and do not receive tags. An attachment-bearing upstream outer
-digest deliberately has no ACR tag: consumers resolve a platform digest from
+image manifests and do not receive tags. Only an outer index actually rejected
+by ACR lacks its original content tag: consumers resolve a platform digest from
 upstream metadata, then download image content using the corresponding ACR tag.
-Source metadata requests may be required for these filtered indexes and moving
+Source metadata requests may be required for these rejected indexes and moving
 tags; image layers need no upstream download on the consumer side. Metadata size
 varies by image/index and is not guaranteed to be 2 KB.
 
@@ -267,8 +273,8 @@ stop the remaining sources, and reruns reuse matching hash tags. Immutable Docke
 Hub reads may use `mirror.gcr.io` after throttling, always checking the original
 pinned manifest hash. Authentication failures never count as missing images.
 
-An existing clean hash-tagged graph can be verified entirely against ACR during
-an upstream outage. Filtered sources still require their original index metadata
+An existing complete hash-tagged graph can be verified entirely against ACR during
+an upstream outage. Rejected indexes still require their original index metadata
 because the rejected outer index is not stored. No image is rebuilt or deployed
 by synchronization, and no Star-Ferry consumer file is changed.
 

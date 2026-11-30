@@ -27,7 +27,7 @@ SOURCE = re.compile(rf"[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]+)?/(?:{REPOSITORY}/)
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 MIRROR_REPOSITORY = "mirror"
 TRANSIENT_ERRORS = (
-    "toomanyrequests", "too many requests", "429", "rate limit", "ratelimit",
+    "toomanyrequests", "too many requests", "rate limit", "ratelimit",
     "timeout", "timed out", "connection reset", "connection refused",
     "unexpected eof", "temporary failure", "tls handshake", "network is unreachable",
     "500 internal", "502 bad gateway", "503 service", "504 gateway",
@@ -77,6 +77,36 @@ def content_tag(digest: str) -> str:
     return digest.replace(":", "-", 1)
 
 
+class ManifestRejected(RuntimeError):
+    """The destination explicitly refused a manifest, not its credentials or transport."""
+
+
+def rate_limited(error: str) -> bool:
+    return bool(re.search(r"\b429\b", error)) or any(
+        marker in error for marker in ("toomanyrequests", "too many requests", "rate limit", "ratelimit"))
+
+
+def transient_error(error: str) -> bool:
+    return rate_limited(error) or any(marker in error for marker in TRANSIENT_ERRORS)
+
+
+def destination_manifest_rejected(error: str) -> bool:
+    error = error.lower()
+    if ("writing manifest" not in error
+            or transient_error(error) or "unauthorized" in error or "authentication" in error):
+        return False
+    # ACR uses DENIED for this explicit media-type rejection as well as for
+    # access control. Only the specific manifest-class response is compatible
+    # fallback; a generic DENIED must still fail delivery.
+    if "denied" in error and "unknown manifest class" not in error:
+        return False
+    return any(marker in error for marker in (
+        "manifest invalid", "manifest_invalid", "manifest unknown", "manifest_unknown",
+        "unsupported", "unknown manifest class", "400 bad request", "status code 400",
+        "405 method not allowed", "415 unsupported",
+    ))
+
+
 class Registry:
     def __init__(self, authfile: pathlib.Path, secrets: dict[str, str]):
         self.authfile = authfile
@@ -120,12 +150,12 @@ class Registry:
                 error = result.stderr.decode(errors="replace").lower()
                 source_throttled = command[0] == "inspect" or "pull rate limit" in error or "initializing source" in error
                 if (result.returncode and source_throttled and cache_eligible and not self.use_dockerhub_cache and attempt < 3
-                        and any(marker in error for marker in ("toomanyrequests", "too many requests", "429", "rate limit", "ratelimit"))):
+                        and rate_limited(error)):
                     self.use_dockerhub_cache = True
                     command[source_position] = cache_source
                     print("Docker Hub source rate limit; retrying the same digest through mirror.gcr.io", flush=True)
                     continue
-                if result.returncode == 0 or not any(marker in error for marker in TRANSIENT_ERRORS) or attempt == 3:
+                if result.returncode == 0 or not transient_error(error) or attempt == 3:
                     return result
             except subprocess.TimeoutExpired:
                 if attempt == 3:
@@ -169,6 +199,12 @@ class Registry:
             "--src-no-creds", "--dest-authfile", str(self.authfile),
             f"docker://{source}", f"docker://{destination}", timeout=600,
         )
+        self.require_copy_success(result)
+
+    def require_copy_success(self, result: subprocess.CompletedProcess) -> None:
+        error = result.stderr.decode(errors="replace")
+        if result.returncode and destination_manifest_rejected(error):
+            raise ManifestRejected(self.redact(error.strip()))
         self.require_success(result)
 
     def copy_index(self, raw: bytes, destination: str) -> None:
@@ -178,7 +214,7 @@ class Registry:
             result = self.run("copy", "--multi-arch", "index-only", "--preserve-digests",
                               "--retry-times", "3", "--dest-authfile", str(self.authfile),
                               f"dir:{directory}", f"docker://{destination}", timeout=600)
-            self.require_success(result)
+            self.require_copy_success(result)
 
     def platform(self, reference: str, *, destination: bool = False) -> dict:
         authentication = ["--authfile", str(self.authfile)] if destination else ["--no-creds"]
@@ -216,14 +252,13 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
     root_digest = image.source.split("@", 1)[1] if "@" in image.source else registry.inspect(image.pull_reference)
     visited = []
 
-    def visit(digest: str, descriptor: dict, depth: int = 0, linux_only: bool = False) -> Manifest:
+    def visit(digest: str, descriptor: dict, depth: int = 0) -> Manifest:
         tag = content_tag(digest)
         if depth > 8 or len(visited) >= 1000:
             raise ValueError("excessive manifest graph")
         visited.append(digest)
         platform = descriptor.get("platform") or {}
-        if excluded(descriptor) or (linux_only and platform.get("os") not in {None, "linux"}):
-            return Manifest(digest, None, False, platform, [])
+        auxiliary = excluded(descriptor)
         target = f"{destination}:{tag}"
         existing = registry.inspect(target, destination=True)
         if existing is not None and existing != digest:
@@ -237,18 +272,16 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
         value = json.loads(raw)
         if not isinstance(value, dict) or value.get("schemaVersion") != 2:
             raise ValueError("only OCI/Docker schema-2 manifests are supported")
-        if excluded(value) or value.get("subject"):
-            return Manifest(digest, raw, False, platform, [])
+        auxiliary = auxiliary or excluded(value) or bool(value.get("subject"))
         if "manifests" in value:
             if not isinstance(value["manifests"], list) or not value["manifests"]:
                 raise ValueError("empty or invalid image index")
-            filtered = linux_only or any(excluded(child) for child in value["manifests"])
-            children = [visit(child["digest"], child, depth + 1, filtered) for child in value["manifests"]]
-            return Manifest(digest, raw, all(child.clean for child in children), platform, children, bool(existing))
+            children = [visit(child["digest"], child, depth + 1) for child in value["manifests"]]
+            return Manifest(digest, raw, not auxiliary and all(child.clean for child in children), platform, children, bool(existing))
         config = value.get("config") or {}
         if not isinstance(config, dict):
             raise ValueError("invalid image config descriptor")
-        clean = (config.get("mediaType") in {"application/vnd.oci.image.config.v1+json",
+        clean = (not auxiliary and config.get("mediaType") in {"application/vnd.oci.image.config.v1+json",
                                             "application/vnd.docker.container.image.v1+json"}
                  and isinstance(value.get("layers"), list))
         if clean and not platform:
@@ -260,54 +293,79 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
     return visit(root_digest, {})
 
 
-def delivery_manifests(root: Manifest, image: Image, registry: Registry) -> list[Manifest]:
-    result = []
-    retained = set()
-
-    def collect(node: Manifest, all_platforms: bool):
-        if node.children:
-            for child in node.children:
-                collect(child, all_platforms)
-            if node.clean and all(child.digest in retained for child in node.children):
-                result.append(node)
-                retained.add(node.digest)
-        elif node.clean:
-            if not all_platforms:
-                platform = node.platform or registry.platform(f"{image.repository}@{node.digest}")
-                if platform.get("os") != "linux" or platform.get("architecture") in {None, "", "unknown"}:
-                    return
-            result.append(node)
-            retained.add(node.digest)
-    collect(root, root.clean)
-    if not result:
-        raise ValueError("source has no runnable manifests")
-    return result
-
-
 def synchronize(image: Image, destination: str, registry: Registry, *, status_only: bool = False) -> list[dict]:
     root = resolve_graph(image, destination, registry)
+    nodes = {}
+    def collect(node):
+        for child in node.children:
+            collect(child)
+        nodes[node.digest] = node
+    collect(root)
+    if not any(node.clean and not node.children for node in nodes.values()):
+        raise ValueError("source has no runnable manifests")
+    outer_accepted = root.exists
+    outer_copied = False
+    outer_rejected = False
+    if root.children and not root.exists and not status_only:
+        print(f"Trying complete original index mirror:{content_tag(root.digest)}", flush=True)
+        try:
+            registry.copy(f"{image.repository}@{root.digest}", f"{destination}:{content_tag(root.digest)}")
+            if registry.inspect(f"{destination}:{content_tag(root.digest)}", destination=True) != root.digest:
+                raise RuntimeError("destination digest does not match its content tag")
+            outer_accepted = outer_copied = True
+        except ManifestRejected as error:
+            outer_rejected = True
+            reason = registry.redact(str(error))
+            print(f"ACR rejected original index: {reason}; retaining accepted child manifests", flush=True)
+            append_summary(f"| `{image.source}` | `mirror:{content_tag(root.digest)}` | "
+                           "destination manifest rejection; platform fallback |\n")
     results = []
-    unique = {node.digest: node for node in delivery_manifests(root, image, registry)}
-    for node in unique.values():
+    tagged = set()
+    for node in nodes.values():
         tag = content_tag(node.digest)
         target = f"{destination}:{tag}"
         # resolve_graph already verified this tag. All writers share one lock;
         # avoid repeating the same authenticated metadata request here.
         existing = node.exists
         status = "present" if status_only and existing else "unchanged" if existing else "missing"
+        if node is root and root.children:
+            if outer_rejected:
+                continue
+            existing = outer_accepted
+            status = "copied" if outer_copied else status
+        if not status_only and node.children and not all(child.digest in tagged for child in node.children):
+            if existing:
+                raise RuntimeError("existing index has children without direct content tags")
+            print(f"Omitting index mirror:{tag}: a child manifest was rejected", flush=True)
+            continue
         if not existing and not status_only:
             print(f"Copying {image.repository}@{node.digest} -> mirror:{tag}", flush=True)
-            if node.children:
-                registry.copy_index(node.raw, target)
-            else:
-                registry.copy(f"{image.repository}@{node.digest}", target)
+            try:
+                if node.children:
+                    registry.copy_index(node.raw, target)
+                else:
+                    registry.copy(f"{image.repository}@{node.digest}", target)
+            except ManifestRejected as error:
+                # A failed full copy may have stored earlier attachments by
+                # digest. Tag every accepted manifest, including attachments;
+                # never leave successfully copied children untagged on purpose.
+                if not outer_rejected or (node.clean and not node.children and node.platform.get("os") == "linux"):
+                    raise
+                print(f"ACR rejected child mirror:{tag}: {registry.redact(str(error))}", flush=True)
+                continue
             if registry.inspect(target, destination=True) != node.digest:
                 raise RuntimeError("destination digest does not match its content tag")
             status = "copied"
-        result = {"digest": node.digest, "tag": tag, "status": status, "platform": node.platform}
+        if existing or status == "copied":
+            tagged.add(node.digest)
+        kind = "index" if node.children else "runtime" if node.clean else "attachment"
+        result = {"digest": node.digest, "tag": tag, "status": status, "platform": node.platform, "kind": kind}
         results.append(result)
         print(f"mirror:{tag}: {status}", flush=True)
         append_summary(f"| `{image.source}` | `mirror:{tag}` | {status} |\n")
+    if outer_rejected and not any(node.digest in tagged and node.clean and not node.children
+                                  and node.platform.get("os") == "linux" for node in nodes.values()):
+        raise RuntimeError("rejected index has no usable Linux platform fallback")
     return results
 
 

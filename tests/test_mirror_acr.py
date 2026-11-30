@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-from mirror_acr import Image, Registry, content_tag, manifest_digest, read_images, run_requests, select_images, synchronize
+from mirror_acr import (Image, ManifestRejected, Registry, content_tag, destination_manifest_rejected,
+                        manifest_digest, read_images, run_requests, select_images, synchronize)
 
 
 def raw(value):
@@ -30,10 +31,21 @@ def index(children):
 
 
 class MemoryRegistry:
-    def __init__(self, source, destination=None):
+    def __init__(self, source, destination=None, rejected=()):
         self.source = {f"registry.example/ns/image@{manifest_digest(body)}": body for body in source}
         self.destination = destination or {}
         self.manifests, self.reads, self.copies = {}, [], []
+        self.rejected = set(rejected)
+        self.attempts = []
+
+    def redact(self, value):
+        return value
+
+    def reject_graph(self, body):
+        if manifest_digest(body) in self.rejected:
+            raise ManifestRejected("writing manifest: manifest invalid")
+        for child in json.loads(body).get("manifests", []):
+            self.reject_graph(self.source["registry.example/ns/image@" + child["digest"]])
 
     def inspect(self, reference, *, destination=False):
         self.reads.append((reference, destination))
@@ -46,10 +58,14 @@ class MemoryRegistry:
 
     def copy(self, source, target):
         body = self.source[source]
+        self.attempts.append(manifest_digest(body))
+        self.reject_graph(body)
         self.destination[target] = body
-        self.copies.append((manifest_digest(body), "runtime"))
+        self.copies.append((manifest_digest(body), "all" if "manifests" in json.loads(body) else "runtime"))
 
     def copy_index(self, body, target):
+        if manifest_digest(body) in self.rejected:
+            raise ManifestRejected("writing manifest: manifest invalid")
         for item in json.loads(body)["manifests"]:
             assert "acr.example/ns/mirror:" + content_tag(item["digest"]) in self.destination
         self.destination[target] = body
@@ -61,8 +77,8 @@ class MemoryRegistry:
 
 
 class ContentAddressedTests(unittest.TestCase):
-    def sync(self, body, others=(), destination=None, status_only=False):
-        registry = MemoryRegistry([body, *others], destination)
+    def sync(self, body, others=(), destination=None, status_only=False, rejected=()):
+        registry = MemoryRegistry([body, *others], destination, rejected)
         image = Image("registry.example/ns/image@" + manifest_digest(body))
         results = synchronize(image, "acr.example/ns/mirror", registry, status_only=status_only)
         return registry, results
@@ -79,27 +95,91 @@ class ContentAddressedTests(unittest.TestCase):
         amd, arm = runtime(architecture="amd64"), runtime(architecture="arm64")
         outer = index([descriptor(amd), descriptor(arm, arch="arm64")])
         registry, results = self.sync(outer, [amd, arm])
-        self.assertEqual(registry.copies, [(manifest_digest(amd), "runtime"), (manifest_digest(arm), "runtime"), (manifest_digest(outer), "index")])
+        self.assertEqual(registry.copies, [(manifest_digest(outer), "all"), (manifest_digest(amd), "runtime"), (manifest_digest(arm), "runtime")])
         self.assertEqual(registry.destination["acr.example/ns/mirror:" + content_tag(manifest_digest(outer))], outer)
         self.assertEqual(len(results), 3)
 
-    def test_proof_index_delivers_only_linux_runtimes_and_no_new_index(self):
+    def test_proof_index_is_attempted_and_preserved_with_every_child_directly_tagged(self):
         amd, arm, win = [runtime(architecture=x) for x in ("amd64", "arm64", "windows")]
         proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
         outer = index([descriptor(amd), descriptor(arm, arch="arm64"), descriptor(win, os="windows"),
                        descriptor(proof, os="unknown", arch="unknown", annotations={"vnd.docker.reference.type": "attestation-manifest"})])
-        # A filtered Linux delivery must not even require Windows metadata.
-        registry, results = self.sync(outer, [amd, arm])
-        self.assertEqual([r["digest"] for r in results], [manifest_digest(amd), manifest_digest(arm)])
-        self.assertTrue(all(kind == "runtime" for _, kind in registry.copies))
+        registry, results = self.sync(outer, [amd, arm, win, proof])
+        self.assertEqual(registry.copies[0], (manifest_digest(outer), "all"))
+        self.assertEqual({r["digest"] for r in results}, {manifest_digest(x) for x in (amd, arm, win, proof, outer)})
+        self.assertEqual(registry.destination["acr.example/ns/mirror:" + content_tag(manifest_digest(outer))], outer)
+        self.assertEqual(next(r["kind"] for r in results if r["digest"] == manifest_digest(proof)), "attachment")
+
+    def test_explicit_attachment_rejection_falls_back_and_tags_all_accepted_children(self):
+        body = runtime()
+        accepted = runtime(proof="supported")
+        rejected = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(body), descriptor(accepted, os="unknown", arch="unknown"),
+                       descriptor(rejected, os="unknown", arch="unknown")])
+        registry, results = self.sync(outer, [body, accepted, rejected], rejected=[manifest_digest(rejected)])
+        self.assertEqual(registry.attempts[0], manifest_digest(outer))
+        self.assertEqual({r["digest"] for r in results}, {manifest_digest(body), manifest_digest(accepted)})
+        self.assertNotIn("acr.example/ns/mirror:" + content_tag(manifest_digest(outer)), registry.destination)
+
+    def test_rejected_outer_still_tags_accepted_proofs_and_original_nested_indexes(self):
+        body = runtime()
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        nested = index([descriptor(body), descriptor(proof, os="unknown", arch="unknown")])
+        outer = index([descriptor(nested)])
+        registry, results = self.sync(outer, [body, proof, nested], rejected=[manifest_digest(outer)])
+        self.assertEqual({r["digest"] for r in results}, {manifest_digest(x) for x in (body, proof, nested)})
+
+    def test_transport_and_authentication_errors_never_become_platform_fallback(self):
+        body = runtime()
+        outer = index([descriptor(body)])
+        for message in ("network timeout", "unauthorized", "upstream unavailable", "too many requests"):
+            registry = MemoryRegistry([body, outer])
+            with patch.object(registry, "copy", side_effect=RuntimeError(message)) as copy:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    synchronize(Image("registry.example/ns/image@" + manifest_digest(outer)), "acr.example/ns/mirror", registry)
+                copy.assert_called_once()
+            self.assertFalse(registry.destination)
+
+    def test_failed_required_child_after_accepted_outer_cannot_report_success(self):
+        body = runtime()
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(body), descriptor(proof, os="unknown", arch="unknown")])
+        destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(outer)): outer}
+        with self.assertRaises(ManifestRejected):
+            self.sync(outer, [body, proof], destination, rejected=[manifest_digest(proof)])
+
+    def test_rejected_linux_runtime_cannot_be_hidden_by_outer_fallback(self):
+        body = runtime()
+        outer = index([descriptor(body)])
+        with self.assertRaises(ManifestRejected):
+            self.sync(outer, [body], rejected=[manifest_digest(outer), manifest_digest(body)])
+
+    def test_complete_attestation_graph_needs_no_upstream_reads_on_rerun(self):
+        body = runtime()
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(body), descriptor(proof, os="unknown", arch="unknown")])
+        destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(m)): m for m in (body, proof, outer)}
+        registry, result = self.sync(outer, [], destination)
+        self.assertTrue(all(destination for _, destination in registry.reads))
+        self.assertFalse(registry.copies)
+        self.assertEqual([m["status"] for m in result], ["unchanged"] * 3)
+
+    def test_read_only_reports_missing_outer_and_attachment_without_copying(self):
+        body = runtime()
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(body), descriptor(proof, os="unknown", arch="unknown")])
+        destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(body)): body}
+        registry, result = self.sync(outer, [body, proof], destination, status_only=True)
+        self.assertEqual([m["status"] for m in result], ["present", "missing", "missing"])
+        self.assertFalse(registry.attempts)
 
     def test_empty_config_hidden_behind_valid_platform_is_detected(self):
         body = runtime()
         proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
         outer = index([descriptor(body), descriptor(proof)])
         registry, results = self.sync(outer, [body, proof])
-        self.assertEqual(len(results), 1)
-        self.assertNotIn(manifest_digest(outer), [digest for digest, _ in registry.copies])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(next(r["kind"] for r in results if r["digest"] == manifest_digest(proof)), "attachment")
 
     def test_all_linux_architectures_and_nested_clean_indexes_are_retained(self):
         body = runtime()
@@ -114,7 +194,7 @@ class ContentAddressedTests(unittest.TestCase):
         nested = index([descriptor(body)])
         proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
         outer = index([descriptor(nested), descriptor(proof, os="unknown", arch="unknown")])
-        registry, results = self.sync(outer, [body, nested])
+        registry, results = self.sync(outer, [body, nested, proof], rejected=[manifest_digest(proof)])
         self.assertEqual([v["digest"] for v in results], [manifest_digest(body), manifest_digest(nested)])
         self.assertNotIn(manifest_digest(outer), [digest for digest, _ in registry.copies])
 
@@ -151,7 +231,7 @@ class ContentAddressedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refusing overwrite"):
             self.sync(body, destination=destination)
 
-    def test_partial_copy_reuses_completed_children_and_never_publishes_dangling_index(self):
+    def test_interrupted_tagging_repairs_missing_children_even_after_outer_succeeded(self):
         amd, arm = runtime(architecture="amd64"), runtime(architecture="arm64")
         outer = index([descriptor(amd), descriptor(arm, arch="arm64")])
         registry = MemoryRegistry([outer, amd, arm])
@@ -162,9 +242,9 @@ class ContentAddressedTests(unittest.TestCase):
             copy(source, target)
         with patch.object(registry, "copy", side_effect=interrupted), self.assertRaises(RuntimeError):
             synchronize(image, "acr.example/ns/mirror", registry)
-        self.assertNotIn("acr.example/ns/mirror:" + content_tag(manifest_digest(outer)), registry.destination)
+        self.assertIn("acr.example/ns/mirror:" + content_tag(manifest_digest(outer)), registry.destination)
         result = synchronize(image, "acr.example/ns/mirror", registry)
-        self.assertEqual([r["status"] for r in result], ["unchanged", "copied", "copied"])
+        self.assertEqual([r["status"] for r in result], ["unchanged", "copied", "unchanged"])
 
     def test_same_manifest_used_by_multiple_descriptors_gets_one_tag(self):
         body = runtime()
@@ -206,6 +286,21 @@ class ContentAddressedTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_manifest_rejection_requires_an_explicit_destination_manifest_error(self):
+        for message in ("writing manifest: manifest invalid", "writing manifest: unsupported media type",
+                        "writing manifest: denied: unknown manifest class for application/vnd.oci.empty.v1+json",
+                        "writing manifest sha256:" + "a429" * 16 + ": denied: unknown manifest class for application/vnd.oci.empty.v1+json",
+                        "writing manifest list: status code 400", "writing manifest: MANIFEST_UNKNOWN"):
+            self.assertTrue(destination_manifest_rejected(message))
+            registry = Registry(pathlib.Path("/tmp/auth.json"), {})
+            registry.run = Mock(return_value=subprocess.CompletedProcess([], 1, b"", message.encode()))
+            with self.assertRaises(ManifestRejected): registry.copy("source", "destination")
+        for message in ("reading manifest: manifest unknown", "initializing source: unsupported media type",
+                        "writing manifest: unauthorized", "writing manifest: denied",
+                        "writing manifest: status code 503", "writing manifest: rate limit",
+                        "writing manifest: TLS handshake timeout", "writing manifest: connection reset"):
+            self.assertFalse(destination_manifest_rejected(message))
+
     def test_source_rate_limit_uses_same_digest_cache_without_rewriting_destination(self):
         digest = "sha256:" + "a" * 64
         source = f"docker://docker.io/aquasec/trivy@{digest}"
