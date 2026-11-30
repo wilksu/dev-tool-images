@@ -248,6 +248,10 @@ creation setting. Delivery never changes visibility or uses management APIs.
 The trusted planner groups at most four sources per job, without registry
 credentials. Jobs run one at a time and retain a separate diagnostic report;
 completed-job logs are available even while later groups are still running.
+Use `gh api repos/wilksu/dev-tool-images/actions/jobs/<job-id>/logs
+--allow-escape-sequences` for a completed job; `gh run view --log` can still
+refuse while the overall run is in progress. Logs for the active job may not
+be available from the archive API until that job ends.
 Failed groups can be retried independently with GitHub's **Re-run failed jobs**.
 Each source logs its position, manifest count and elapsed time, and checkpoints
 its result so a later interruption does not discard completed-source diagnostics.
