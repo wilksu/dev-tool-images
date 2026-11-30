@@ -1,4 +1,5 @@
 """Transport safety and content-addressed, directly tagged manifest graph tests."""
+import io
 import json
 import pathlib
 import subprocess
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-from mirror_acr import Image, Registry, content_tag, manifest_digest, read_images, select_images, synchronize
+from mirror_acr import Image, Registry, content_tag, manifest_digest, read_images, run_requests, select_images, synchronize
 
 
 def raw(value):
@@ -138,6 +139,40 @@ class ContentAddressedTests(unittest.TestCase):
         destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(body)): runtime(changed=True)}
         with self.assertRaisesRegex(ValueError, "refusing overwrite"):
             self.sync(body, destination=destination)
+
+    def test_partial_copy_reuses_completed_children_and_never_publishes_dangling_index(self):
+        amd, arm = runtime(architecture="amd64"), runtime(architecture="arm64")
+        outer = index([descriptor(amd), descriptor(arm, arch="arm64")])
+        registry = MemoryRegistry([outer, amd, arm])
+        image = Image("registry.example/ns/image@" + manifest_digest(outer))
+        copy = registry.copy
+        def interrupted(source, target):
+            if source.endswith(manifest_digest(arm)): raise RuntimeError("temporary failure")
+            copy(source, target)
+        with patch.object(registry, "copy", side_effect=interrupted), self.assertRaises(RuntimeError):
+            synchronize(image, "acr.example/ns/mirror", registry)
+        self.assertNotIn("acr.example/ns/mirror:" + content_tag(manifest_digest(outer)), registry.destination)
+        result = synchronize(image, "acr.example/ns/mirror", registry)
+        self.assertEqual([r["status"] for r in result], ["unchanged", "copied", "copied"])
+
+    def test_same_manifest_used_by_multiple_descriptors_gets_one_tag(self):
+        body = runtime()
+        outer = index([descriptor(body), descriptor(body)])
+        registry, result = self.sync(outer, [body])
+        self.assertEqual(len(result), 2)
+        self.assertEqual(len(registry.copies), 2)
+
+    def test_source_failure_is_redacted_and_does_not_stop_other_sources(self):
+        images = [Image("docker.io/library/nginx:1"), Image("docker.io/library/redis:7")]
+        secrets = {"ACR_USERNAME": "user", "ACR_PASSWORD": "password", "ACR_REGISTRY": "acr.example", "ACR_NAMESPACE": "private-ns"}
+        with tempfile.TemporaryDirectory() as directory, patch("mirror_acr.credentials", return_value=secrets), \
+                patch.object(Registry, "login"), patch("mirror_acr.synchronize", side_effect=[RuntimeError("password"), []]), \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            report = pathlib.Path(directory) / "report.json"
+            self.assertEqual(run_requests(images, report_path=report), 1)
+            self.assertNotIn("password", stderr.getvalue())
+            self.assertEqual([v["status"] for v in json.loads(report.read_text())], ["failed", "ok"])
+            self.assertNotIn("private-ns", report.read_text())
 
     def test_list_is_source_only_and_selection_uses_sources(self):
         with tempfile.TemporaryDirectory() as directory:

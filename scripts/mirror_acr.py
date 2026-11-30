@@ -198,8 +198,13 @@ class Manifest:
 
 
 def excluded(descriptor: dict) -> bool:
+    if not isinstance(descriptor, dict):
+        raise ValueError("invalid manifest descriptor")
     platform = descriptor.get("platform") or {}
-    return (descriptor.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest"
+    annotations = descriptor.get("annotations") or {}
+    if not isinstance(platform, dict) or not isinstance(annotations, dict):
+        raise ValueError("invalid manifest platform or annotations")
+    return (annotations.get("vnd.docker.reference.type") == "attestation-manifest"
             or platform.get("os") == "unknown" or platform.get("architecture") == "unknown"
             or descriptor.get("mediaType") == "application/vnd.oci.empty.v1+json"
             or bool(descriptor.get("artifactType")))
@@ -229,7 +234,7 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
         if manifest_digest(raw) != digest:
             raise ValueError("manifest content does not match its digest")
         value = json.loads(raw)
-        if value.get("schemaVersion") != 2:
+        if not isinstance(value, dict) or value.get("schemaVersion") != 2:
             raise ValueError("only OCI/Docker schema-2 manifests are supported")
         if excluded(value) or value.get("subject"):
             return Manifest(digest, raw, False, platform, [])
@@ -238,7 +243,9 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
                 raise ValueError("empty or invalid image index")
             children = [visit(child["digest"], child, depth + 1) for child in value["manifests"]]
             return Manifest(digest, raw, all(child.clean for child in children), platform, children)
-        config = value.get("config", {})
+        config = value.get("config") or {}
+        if not isinstance(config, dict):
+            raise ValueError("invalid image config descriptor")
         clean = (config.get("mediaType") in {"application/vnd.oci.image.config.v1+json",
                                             "application/vnd.docker.container.image.v1+json"}
                  and isinstance(value.get("layers"), list))
