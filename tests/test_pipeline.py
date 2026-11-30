@@ -288,6 +288,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(sync["strategy"]["max-parallel"], 1)
         self.assertFalse(sync["strategy"]["fail-fast"])
         self.assertNotIn("ACR_PASSWORD", str(mirror["jobs"]["plan"]))
+        report = next(step for step in sync["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertIn("github.run_attempt", report["with"]["name"])
         self.assertIn("conclusion == 'success'", sync["if"])
         self.assertIn("github.ref == 'refs/heads/master'", sync["if"])
         self.assertEqual(sync["concurrency"]["queue"], "max")

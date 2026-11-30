@@ -253,6 +253,8 @@ Use `gh api repos/wilksu/dev-tool-images/actions/jobs/<job-id>/logs
 refuse while the overall run is in progress. Logs for the active job may not
 be available from the archive API until that job ends.
 Failed groups can be retried independently with GitHub's **Re-run failed jobs**.
+Report names include the group and run attempt, preserving prior diagnostics
+without immutable-artifact name conflicts on retries.
 Each source logs its position, manifest count and elapsed time, and checkpoints
 its result so a later interruption does not discard completed-source diagnostics.
 
