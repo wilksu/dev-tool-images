@@ -140,6 +140,27 @@ class RecordTests(unittest.TestCase):
 
 
 class PassiveDeliveryTests(unittest.TestCase):
+    def test_schedule_skips_older_active_delivery_without_loading_sources_or_releases(self):
+        github = Mock(prefix="/repos/wilksu/dev-tool-images")
+        github.json.return_value = {"workflow_runs": [{"id": 100, "status": "in_progress"}]}
+        self.assertEqual(plan(github, "schedule", {}, run_id=200), [])
+        github.pages.assert_not_called()
+
+    def test_schedule_does_not_wait_for_itself_newer_runs_or_completed_runs(self):
+        github = Mock(prefix="/repos/wilksu/dev-tool-images")
+        github.json.return_value = {"workflow_runs": [{"id": 100, "status": "completed"},
+                                                       {"id": 200, "status": "in_progress"},
+                                                       {"id": 300, "status": "pending"}]}
+        github.pages.return_value = []
+        self.assertEqual(len(plan(github, "schedule", {}, run_id=200)), 52)
+        github.json.assert_called()
+
+    def test_manual_intent_is_not_suppressed_by_scheduled_overlap_rule(self):
+        github = Mock()
+        github.pages.return_value = []
+        self.assertEqual(len(plan(github, "workflow_dispatch", {}, run_id=200)), 52)
+        github.json.assert_not_called()
+
     def github(self):
         value, _ = record()
         github = Mock(repository="wilksu/dev-tool-images", prefix="/repos/wilksu/dev-tool-images")

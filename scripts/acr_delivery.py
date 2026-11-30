@@ -85,11 +85,23 @@ def select_requests(requests: list[Image], selection: str = "") -> list[Image]:
     return select_images(requests, selection)
 
 
-def plan(github: GitHub, event_name: str, event: dict, selection: str = "") -> list[Image]:
+def older_delivery_active(github: GitHub, run_id: int) -> bool:
+    for status in ("in_progress", "pending", "queued"):
+        result = github.json("GET", f"{github.prefix}/actions/workflows/mirror-acr.yml/runs?status={status}&per_page=100")
+        if any(run["id"] < run_id and run.get("status") in {"in_progress", "pending", "queued"}
+               for run in result["workflow_runs"]):
+            return True
+    return False
+
+
+def plan(github: GitHub, event_name: str, event: dict, selection: str = "", *, run_id: int | None = None) -> list[Image]:
     if event_name == "workflow_run":
         return [to_request(completed_record(github, int(event["workflow_run"]["id"])))]
     if event_name not in {"push", "schedule", "workflow_dispatch"}:
         raise ValueError("unsupported ACR trigger")
+    if event_name == "schedule" and run_id is not None and older_delivery_active(github, run_id):
+        print("Skipped scheduled reconciliation: an older delivery or status run is still active")
+        return []
     requests = external_requests()
     if event_name != "push":
         requests.extend(to_request(record) for record in published_records(github))
@@ -100,7 +112,7 @@ def batches(images: list[Image], size: int = 4) -> dict:
     images = select_images(images)
     return {"include": [{"group": number // size + 1,
                          "sources": [image.source for image in images[number:number + size]]}
-                        for number in range(0, len(images), size)]}
+                        for number in range(0, len(images), size)] or [{"group": 0, "sources": []}]}
 
 
 def main() -> int:
@@ -124,12 +136,12 @@ def main() -> int:
     else:
         event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         requests = plan(GitHub(catalog["source_repository"]), os.environ["GITHUB_EVENT_NAME"], event,
-                        os.environ.get("MIRROR_IMAGES", ""))
+                        os.environ.get("MIRROR_IMAGES", ""), run_id=int(os.environ["GITHUB_RUN_ID"]))
     if args.plan:
         matrix = batches(requests)
         write_github_output("matrix", json.dumps(matrix, separators=(",", ":")))
         write_github_output("has_sources", str(bool(requests)).lower())
-        print(f"Planned {len(requests)} sources in {len(matrix['include'])} serial groups")
+        print(f"Planned {len(requests)} sources in {len(matrix['include']) if requests else 0} serial groups")
         return 0
     return run_requests(requests, status_only=os.environ.get("MIRROR_STATUS_ONLY") == "true",
                         report_path=pathlib.Path(os.environ["RUNNER_TEMP"]) / "acr-results.json")

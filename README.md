@@ -236,6 +236,11 @@ varies by image/index and is not guaranteed to be 2 KB.
 | Daily 09:23 Asia/Kuala_Lumpur (01:23 UTC) | Source list plus completed generated releases |
 | Manual **Mirror images to ACR** | Same reconciliation, with optional source filter and read-only status |
 
+The scheduled planner skips its pass when an older delivery/status run is active
+or queued. Manual requests, source-list updates and Publish notifications keep
+their intent and enter the shared queue normally. A skipped scheduled pass
+creates no registry jobs and accesses no ACR credentials.
+
 Changes to delivery code and docs run pipeline checks without copying images.
 Removing obsolete delivery-only catalog metadata also runs checks without tool
 builds; changes to actual tool platforms/configuration still build the tools.
