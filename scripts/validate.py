@@ -10,7 +10,6 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from image_config import RUNNERS, build_arguments, legacy_catalog, load_catalog, load_image, read_json
 from acr_delivery import external_requests, select_requests
-from release_records import load_imports, to_request
 from resolve_release import resolve_release
 
 
@@ -45,7 +44,6 @@ def validate_image(
     assert entry["driver"] in {"inventory", "android"}
     assert entry["platforms"] and len(set(entry["platforms"])) == len(entry["platforms"])
     assert set(entry["platforms"]) <= set(RUNNERS)
-    assert entry["acr_copy_mode"] in {"exact", "runtime-only"}
     assert entry["inputs"] and all(not path.startswith("/") and ".." not in path.split("/") for path in entry["inputs"])
     assert (ROOT / entry["fixture"]).is_dir()
 
@@ -140,8 +138,8 @@ def main() -> None:
         else:
             raise AssertionError("revision mismatch was accepted")
     validate_workflows()
-    requests = select_requests(external_requests() + [to_request(record) for record in load_imports()])
-    print(f"Validated {len(catalog['images'])} owned images and {len(requests)} external/imported delivery intents")
+    requests = select_requests(external_requests())
+    print(f"Validated {len(catalog['images'])} owned images and {len(requests)} source references")
 
 
 if __name__ == "__main__":

@@ -54,10 +54,11 @@ publishes that revision to `ghcr.io/wilksu/dev-tool-images/android-go-tools`.
 The unified Publish pipeline copies the verified OCI runtime content and
 proofs without rebuilding, and emits the same release record as the other tools.
 The ACR workflow passively consumes the successful publication and copies its
-runtime platforms. ACR delivery can be retried independently of publication.
+runtime manifests into the shared `mirror:sha256-<manifest-hash>` repository. ACR delivery can be retried independently of publication.
 The `sha-<full-commit-sha>` registry tag is a discovery handle. Pin the digest
-from the GitHub Release's `release.json` or the ACR run's summary when using the
-image; the ACR index omits proof descriptors and has its own recorded digest.
+from the GitHub Release's `release.json` for GHCR. For ACR, use the original
+platform manifest digest to derive its content tag. Proof indexes are omitted;
+no transformed index or consumer mapping is generated.
 
 The image retains the component notices provided in the Android tool archives.
 Google lists these archives under the Android SDK License Agreement, which

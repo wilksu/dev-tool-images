@@ -142,31 +142,22 @@ runtime manifests and proofs, and copies them to GHCR without rebuilding.
 Only the `:sha-<revision>` discovery tag is written. GitHub build provenance and
 an anonymous GHCR digest/platform check must also pass.
 
-A generated `release.json` asset on the matching GitHub Release records the
-source digest, platforms, revision, source run, ACR alias and expected ACR digest.
-The workflow first saves it in a draft release before writing the GHCR tag, then
-completes the release after publication checks. The record is immutable: a
-retry reuses the recorded candidate or existing GHCR digest, and refuses to
-overwrite an unrecorded or changed revision tag. Release candidate artifacts
-are retained for 90 days; an interrupted first upload needs those original
-artifacts while its draft is pending. If they expire, publication fails rather
-than rebuilding different content under an existing identity. Completed releases
-and subsequent ACR repairs do not depend on those temporary artifacts.
+A generated schema-2 `release.json` asset on the matching GitHub Release records
+only source identity: source digest, platforms, revision and source run. It
+contains no ACR aliases, transformed indexes or consumer mapping. The workflow
+saves it in a draft before writing the GHCR tag and completes it after publication
+checks. Retrying reuses the verified candidate or existing GHCR content instead
+of rebuilding a published identity. Candidate artifacts are retained for 90 days;
+completed releases and ACR repairs use durable source records. Existing schema-1
+release assets remain immutable; delivery ignores their obsolete mapping fields.
 
 After **Publish** succeeds, a `workflow_run` event wakes **Mirror images to ACR**.
-The listener uses delivery code from the default branch, reads only bounded JSON
-from that exact run's `release-record` artifact, and verifies the canonical
-repository, workflow path, successful push run, tag, revision, mainline ancestry
-and completed durable record before logging into ACR. It never executes code
-from the notification. ACR failure leaves the GHCR release intact; retry ACR
-alone without rebuilding. No additional secret or personal access token is
-needed. The workflows do not commit state back to Git.
-
-New owned releases preserve every runtime platform in ACR while omitting
-incompatible BuildKit attestation descriptors. Their ACR index digest can differ
-from GHCR; the exact transformed bytes and digest are captured in `release.json`.
-The runtime manifests remain unchanged. Use the registry-specific digest in
-consumer locks. GHCR retains SBOM and provenance; ACR serves runtime images.
+The listener uses default-branch code and reads only bounded JSON from that exact
+successful canonical run. It checks the workflow, tag, revision, ancestry and
+completed durable record before ACR login. It never executes notification code.
+ACR failure leaves GHCR publication intact and can be retried independently.
+This run artifact is internal transport; consumers never download it or consult
+release records to calculate ACR addresses. No personal access token is needed.
 
 The first publish of each GHCR package is a bootstrap operation. The OCI source
 label links the package to this public repository, and the release must prove an
@@ -174,136 +165,119 @@ anonymous manifest read after publishing. If a package does not inherit public
 visibility, an administrator must correct that through the package settings; the
 workflow intentionally does not have or seek permission to change visibility.
 
-## Public image mirrors in ACR
+## Content-addressed mirror in ACR
 
-[`mirrors/images.txt`](mirrors/images.txt) lists public upstream images and their
-target `repository:tag` within the configured ACR namespace, one pair per line.
-The source accepts a tag, a digest, or a readable tag plus a digest. An optional
-third field, `runtime-only`, handles the ACR attestation compatibility exception:
+All delivery uses one repository:
 
 ```text
-docker.io/library/redis:7.4-alpine@sha256:<64-hex-digest> redis:7.4-alpine
-ghcr.io/owner/image@sha256:<64-hex-digest> image:sha-<revision>
-docker.io/moby/buildkit:v0.30.0@sha256:<64-hex-digest> buildkit:v0.30.0 runtime-only
+<ACR_REGISTRY>/<ACR_NAMESPACE>/mirror:sha256-<64 lowercase hex characters>
 ```
 
-The dependency snapshot comes from Star-Ferry's release contract, development
-and test Compose files, Kubernetes/Helm definitions, Dockerfiles, tool versions,
-and tool-image lock. The external list contains 48 entries for runtime services,
-test/observability services, upstream build bases and delivery tools. Four
-already accepted owned tool-image versions/aliases were moved into
-[`releases/imported.json`](releases/imported.json), preserving their exact
-source/ACR digests and existing aliases. This is a one-time historical archive;
-new owned releases are discovered from generated GitHub Release records and
-must not be added to the external list. Local build stages, generated application images and
-placeholder references are excluded. Different configured versions remain
-separate entries; upstream registry proxies are normalized to their origin.
-MinIO is an explicit exception: its original registries currently reject
-anonymous reads, so the list uses the community archive `ghcr.io/netvark/minio`
-([archive source](https://github.com/netvark/minio-docker-build#image-mirrors)).
-Its index digest and all three runtime manifests (amd64, arm64 and ppc64le)
-match the original project pin. The DaoCloud cache was incomplete and is no
-longer used. The workflow preserves the original digest and platforms rather
-than substituting another release or rebuilding it.
+Every tag is exactly its original manifest's SHA256 with `:` replaced by `-`.
+Each push preserves digests and checks the destination hash against the tag.
+A hash tag containing different content is an error and is never overwritten.
+There is no encoded source repository name, custom version alias, rewritten
+index, or downstream snapshot lookup. Consumers derive the tag from an original
+manifest digest and pull layers from ACR.
 
-Version policy: `@sha256:...` is authoritative even when a tag precedes it.
-Without a digest, an explicit version follows only that exact tag, never a
-newer version. A bare `:latest` deliberately opts into rolling updates. The
-committed dependency snapshot pins resolved digests, including the previously
-requested `latest` aliases, so scheduled runs repair missing mirrors without
-upgrading dependencies. To upgrade, edit the list explicitly. Mirroring does
-not deploy or restart applications or rewrite Star-Ferry's consumer locks.
+[`mirrors/images.txt`](mirrors/images.txt) has one public source reference per
+line, with optional comments. It contains the original 48 dependency sources
+and four historical tool-image sources; existing pinned digests are unchanged.
+New owned releases enter automatically through Publish notifications and durable
+release discovery, without hand-maintaining target mappings or tool versions in
+this list. The old imported mapping archive has been removed.
 
-The **Mirror images to ACR** workflow has four entry points:
+```text
+docker.io/library/redis:7.4-alpine@sha256:<64-hex-digest>
+docker.io/library/nginx:1.30.4-alpine
+ghcr.io/wilksu/dev-tool-images/go-contract-tools@sha256:<64-hex-digest>
+```
+
+A digest is authoritative even when preceded by a tag. A tag without a digest
+tracks that exact tag; it never selects a newer version number. The current
+snapshot also pins the previously requested `latest` references. Upgrades remain
+explicit source-list edits. The MinIO exception continues to use the byte-identical
+community archive [`ghcr.io/netvark/minio`](https://github.com/netvark/minio-docker-build#image-mirrors),
+retaining its original index and amd64, arm64 and ppc64le manifests.
+
+Delivery inspects manifest metadata before any copy:
+
+* Ordinary image manifests are copied unchanged to their content tag.
+* Clean multi-platform indexes are retained byte for byte. **Every referenced
+  child manifest/index also receives its own direct content tag**, before the
+  parent is published. An existing outer tag does not hide missing child tags.
+* If an index includes attestations, unknown platforms, OCI-empty configs or
+  other auxiliary artifacts, the enclosing index is omitted. All valid Linux
+  runtime manifests are copied individually under their original hash tags,
+  including additional architectures such as ppc64le. Nested indexes are walked;
+  proof descriptors and Windows entries in this filtered branch are excluded.
+  No replacement index is synthesized. Owned tool images follow the same rules.
+
+This applies the strict requirement that each stored image manifest/index has
+its own directly addressable tag. Config/layer blobs are referenced by their
+image manifests and do not receive tags. An attachment-bearing upstream outer
+digest deliberately has no ACR tag: consumers resolve a platform digest from
+upstream metadata, then download image content using the corresponding ACR tag.
+Source metadata requests may be required for these filtered indexes and moving
+tags; image layers need no upstream download on the consumer side. Metadata size
+varies by image/index and is not guaranteed to be 2 KB.
 
 | Trigger | Scope |
 | --- | --- |
-| A successful **Publish** completes | Only the release recorded by that run |
-| External list or imported archive changes on `master` | External list and historical imports |
-| Daily at 01:23 UTC (09:23 Asia/Kuala_Lumpur) | External list, imports and all completed generated releases |
-| **Actions → Mirror images to ACR → Run workflow** | Same reconciliation, with optional target filter/status mode |
+| Successful **Publish** | Only that run's owned release |
+| Source list changes on `master` | Entire source list |
+| Daily 09:23 Asia/Kuala_Lumpur (01:23 UTC) | Source list plus completed generated releases |
+| Manual **Mirror images to ACR** | Same reconciliation, with optional source filter and read-only status |
 
-Changing synchronization scripts, workflow files or documentation runs CI
-checks without launching a copy. Pull requests never enter the ACR workflow or
-receive its credentials. Manual delivery requires `master`. Schedules repair
-missing content and catch missed notifications; they do not build or upgrade.
-The optional manual `images` field selects comma-separated target repository
-names or exact `repository:tag` values, so a failed subset can be retried.
-Select **check_only** to inspect remote state without copying. This read-only
-mode reports `present`, `missing`, or `different`; missing entries are inventory
-results rather than failed copy operations. One status workflow may run alongside
-the serialized upload workflow, adding only one sequential registry request.
+Changes to delivery code and docs run pipeline checks without copying images.
+Removing obsolete delivery-only catalog metadata also runs checks without tool
+builds; changes to actual tool platforms/configuration still build the tools.
+Pull requests receive no ACR credentials. Manual delivery requires `master`.
+The `images` field accepts comma-separated full source references, source
+repository paths or their last name (for example `minio` or `go-contract-tools`).
+`check_only` inspects remote tags without writes. Summary and optional `acr-results`
+reports are diagnostic only; consumers never need to download an Actions ZIP.
 
-Configure all four values as repository **Actions Secrets**: `ACR_USERNAME`,
-`ACR_PASSWORD`, `ACR_REGISTRY`, and `ACR_NAMESPACE`. Use the Registry fixed password
-and the public registry hostname without a scheme or path. Pre-create the
-namespace and target repositories, and grant the dedicated RAM account pull/push
-access to those repositories. Targets must already exist or the namespace must
-permit automatic repository creation on push. The workflow does not call ACR
-management APIs or change visibility.
+Keep the four existing repository Actions Secrets: `ACR_USERNAME`, `ACR_PASSWORD`,
+`ACR_REGISTRY`, `ACR_NAMESPACE`. The repository name is fixed as `mirror`, so no
+new secret is needed. The ACR RAM account must have pull/push access to this
+repository; pre-create it as **private**, or use the namespace's private automatic
+creation setting. Delivery never changes visibility or uses management APIs.
 
-All upload triggers share the job-level `acr-delivery` concurrency group.
-`queue: max` retains up to 100 pending runs instead of replacing an earlier
-pending notification; the daily reconciliation recovers missed/overflowed
-notifications from durable records. See
-[GitHub concurrency queues](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
-Within a run,
-only one image is copied at a time; the hosted Skopeo version limits concurrent
-blob transfers to six, leaving room below ACR's ten-operation limit. Throttling,
-temporary network errors and server errors use bounded exponential backoff with
-jitter (four outer attempts, plus Skopeo's transport retries). Invalid credentials
-and missing source manifests fail promptly. Each copy attempt is bounded to ten
-minutes, so a stalled transfer can retry and reuse already uploaded layers.
-An individual image failure does not
-prevent the remaining list from being processed; the run fails if any image still
-fails after retries, and the Summary identifies the failed entries.
-If an anonymous Docker Hub source hits its pull quota, immutable digest reads
-can retry through the project's existing `mirror.gcr.io` cache. The source
-manifest hash is verified before use; destination addresses and moving tag
-lookups are never redirected. A missing cache entry remains a reported failure.
+All upload entry points share `acr-delivery`, with `queue: max` and cancellation
+disabled. Images and platform manifests are processed serially; Skopeo's default
+six concurrent blob transfers leave room below the requested ten-operation limit.
+Temporary failures use four outer attempts with backoff/jitter and transport
+retries; each copy attempt has a ten-minute timeout. Per-source failures do not
+stop the remaining sources, and reruns reuse matching hash tags. Immutable Docker
+Hub reads may use `mirror.gcr.io` after throttling, always checking the original
+pinned manifest hash. Authentication failures never count as missing images.
 
-Pinned entries check ACR first and skip matching digests without contacting the
-upstream, so a saved snapshot remains usable during an upstream outage. Other
-entries compare the resolved upstream and ACR manifest digests. Matching images are
-skipped; absent or changed images are copied by their resolved digest with all
-upstream platforms preserved, then checked again at ACR. Authentication, network,
-or rate-limit errors fail the run rather than being treated as missing images.
-Generated records declare desired versions; ACR's remote digests determine
-actual synchronization state, so there is no mutable status file to commit back.
-Each run's **Summary** records upstream, target repository/tag, result, digest,
-and check time without exposing the ACR hostname, namespace, or credentials.
-The `acr-results` artifact also contains relative aliases and target digests.
-An unchanged digest means no image layers are copied. Successful images remain
-available if another image fails; rerunning skips them.
+An existing clean hash-tagged graph can be verified entirely against ACR during
+an upstream outage. Filtered sources still require their original index metadata
+because the rejected outer index is not stored. No image is rebuilt or deployed
+by synchronization, and no Star-Ferry consumer file is changed.
 
-For an upstream index containing just one runnable image plus attestations
-(currently Mattermost), synchronization copies that runtime manifest directly.
-Its digest is recorded in the Summary; the attestation wrapper is omitted because
-ACR Personal rejects Mattermost's OCI-empty attestation config. For multi-platform
-entries marked `runtime-only` (BuildKit and the current Dockerfile frontend), the
-copy retains every runtime platform and its original manifest digest, omits the
-incompatible attestation descriptors, then publishes and verifies a new index.
-Existing runtime manifests from a partial copy are reused without temporary
-platform tags. The resulting **index digest differs from upstream**: use the
-target digest in the Summary or the configured target tag when consuming it.
-Other multi-platform indexes such as nginx are kept intact. Mirror-only changes do not trigger the
-development tool images' build CI.
+The first migration copies all declared sources into `mirror`. **Old repositories
+are retained until consumers validate the new protocol.** No automatic deletion
+is implemented. Any future garbage collector must include current source-list
+intents **and automatically published owned release records**, and walk their
+manifest graphs; cleaning from only the third-party list could remove live tool
+releases. Removing a source entry does not itself delete tags.
 
-Validate locally without credentials or registry access:
+Validate without credentials or registry access:
 
 ```sh
 python3 -m pip install -r requirements-ci.txt
 make check
 ```
 
-GitHub scheduled runs can be delayed, and scheduled workflows in public
-repositories are automatically disabled after 60 days without repository activity.
-See [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
-
-For workflow linting, `actionlint` 1.7.12 needs the narrow option
-`-ignore 'unexpected key "queue" for "concurrency" section'` because that
-release predates support for GitHub's documented queue setting. The pipeline
-tests independently check the queue and cancellation contract.
+`actionlint` 1.7.12 needs the narrow option
+`-ignore 'unexpected key "queue" for "concurrency" section'` for GitHub's
+[documented queue setting](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+Pipeline tests check the queue/cancellation contract independently. GitHub
+scheduled runs can be delayed or disabled after prolonged public-repo inactivity;
+manual reconciliation remains available.
 
 ## Supply-chain boundary
 

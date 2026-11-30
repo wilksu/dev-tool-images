@@ -50,6 +50,25 @@ def changed_paths(event_name: str, event: dict) -> list[str]:
     return [path.decode("utf-8") for path in raw.split(b"\0") if path]
 
 
+def catalog_build_changed(event_name: str, event: dict) -> bool:
+    """Removing obsolete delivery policy must not launch five tool builds."""
+    before, after = ((event["pull_request"]["base"]["sha"], event["pull_request"]["head"]["sha"])
+                     if event_name == "pull_request" else (event["before"], event["after"]))
+    if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (before, after)):
+        raise ValueError("invalid change boundary")
+    def projection(revision):
+        result = subprocess.run(["git", "show", f"{revision}:catalog/images.json"], check=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        value = json.loads(result.stdout)
+        for entry in value["images"].values():
+            entry.pop("acr_copy_mode", None)
+        return value
+    try:
+        return projection(before) != projection(after)
+    except (subprocess.CalledProcessError, ValueError, KeyError):
+        return True  # Missing/new catalogs require full verification.
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--paths", nargs="*", help="explicit paths for local planning")
@@ -64,7 +83,10 @@ def main() -> None:
             raise ValueError("unknown image selection")
         result = {"images": names, "build": True, "matrix": ci_matrix(catalog, names)}
     else:
-        result = plan_changes(args.paths if args.paths is not None else changed_paths(event_name, event))
+        paths = args.paths if args.paths is not None else changed_paths(event_name, event)
+        if args.paths is None and "catalog/images.json" in paths and not catalog_build_changed(event_name, event):
+            paths.remove("catalog/images.json")
+        result = plan_changes(paths)
     if "GITHUB_OUTPUT" in os.environ:
         write_github_output("build", str(result["build"]).lower())
         write_github_output("matrix", json.dumps(result["matrix"], separators=(",", ":")))

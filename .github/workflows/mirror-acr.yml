@@ -8,11 +8,10 @@ on:
     branches: [master]
     paths:
       - mirrors/images.txt
-      - releases/imported.json
   workflow_dispatch:
     inputs:
       images:
-        description: 'Optional comma-separated target repositories or repository:tag values; empty reconciles all'
+        description: 'Optional comma-separated source references or source repository names; empty reconciles all'
         type: string
         required: false
       check_only:

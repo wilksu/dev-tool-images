@@ -15,12 +15,12 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from acr_delivery import completed_record, external_requests, notification_record, plan, select_requests
-from change_plan import changed_paths, plan_changes
+from change_plan import catalog_build_changed, changed_paths, plan_changes
 from github_api import GitHub, SafeRedirect
 from image_config import ci_matrix, legacy_catalog, load_catalog
-from mirror_acr import Image, Registry, SyncRequest, manifest_digest, resolve_image, run_requests, synchronize
+from mirror_acr import Image, Registry, manifest_digest, run_requests
 from owned_release import probe
-from release_records import load_imports, make_record, to_request, validate_record
+from release_records import make_record, to_request, validate_record
 from resolve_release import resolve_release
 
 REVISION = "a" * 40
@@ -46,6 +46,18 @@ def notification(value, run_id=123):
 
 
 class RoutingTests(unittest.TestCase):
+    def test_catalog_delivery_metadata_does_not_build_but_platform_changes_do(self):
+        from copy import deepcopy
+        old = json.loads((ROOT / "catalog/images.json").read_text())
+        legacy = deepcopy(old)
+        for entry in legacy["images"].values(): entry["acr_copy_mode"] = "runtime-only"
+        event = {"before": "a" * 40, "after": "b" * 40}
+        with patch("change_plan.subprocess.run", side_effect=[Mock(stdout=json.dumps(legacy)), Mock(stdout=json.dumps(old))]):
+            self.assertFalse(catalog_build_changed("push", event))
+        changed = deepcopy(old)
+        changed["images"]["android-go-tools"]["platforms"].append("linux/arm64")
+        with patch("change_plan.subprocess.run", side_effect=[Mock(stdout=json.dumps(old)), Mock(stdout=json.dumps(changed))]):
+            self.assertTrue(catalog_build_changed("push", event))
     def test_mirror_and_documentation_changes_never_build_tools(self):
         for paths in (["README.md"], ["mirrors/images.txt"], ["scripts/mirror_acr.py", "scripts/acr_delivery.py"],
                       ["releases/imported.json", ".github/workflows/mirror-acr.yml"],
@@ -91,41 +103,34 @@ class RoutingTests(unittest.TestCase):
 
 
 class RecordTests(unittest.TestCase):
-    def test_historical_import_preserves_all_four_original_digests_and_aliases(self):
-        imports = load_imports()
-        self.assertEqual(len(imports), 4)
-        self.assertEqual(len(external_requests()), 48)
-        for value in imports:
-            request = to_request(value)
-            self.assertTrue(request.preserve_index)
-            self.assertEqual(request.expected_digest, value["source"].split("@")[1])
-        self.assertIn("go-contract-tools:sha-ea884874ca2b", {r["target"] for r in imports})
+    def test_source_list_preserves_all_52_sources(self):
+        images = external_requests()
+        self.assertEqual(len(images), 52)
+        self.assertEqual(sum(i.source.startswith("ghcr.io/wilksu/dev-tool-images/") for i in images), 4)
 
-    def test_generated_record_preserves_runtime_platforms_and_pins_transformed_bytes(self):
+    def test_generated_record_is_source_identity_only(self):
         value, _ = record()
-        request = to_request(value)
-        self.assertNotEqual(value["acr_digest"], value["source"].split("@")[1])
-        self.assertEqual(manifest_digest(request.runtime_manifest), value["acr_digest"])
-        self.assertEqual(len(json.loads(request.runtime_manifest)["manifests"]), 2)
-        self.assertEqual(validate_record(value), value)
+        self.assertEqual(value["schema"], 2)
+        self.assertFalse({"target", "copy_mode", "acr_digest", "acr_manifest"}.intersection(value))
+        self.assertEqual(to_request(value), Image(value["source"]))
+
+    def test_legacy_completed_asset_ignores_obsolete_target_mapping(self):
+        value, _ = record()
+        legacy = {**value, "schema": 1, "target": "obsolete:alias", "copy_mode": "runtime-only",
+                  "acr_digest": DIGEST, "acr_manifest": "obsolete transformed index"}
+        self.assertEqual(to_request(legacy), Image(value["source"]))
 
     def test_tampered_release_records_are_rejected(self):
         original, _ = record()
-        for key, value in (("source", "docker.io/attacker/image@" + DIGEST), ("target", "other:tag"),
-                           ("acr_digest", DIGEST), ("revision", "f" * 40), ("platforms", ["linux/amd64"]),
-                           ("source_run_id", True), ("acr_manifest", "not-base64"),
-                           ("image", []), ("platforms", [{}]), ("acr_digest", None)):
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                validate_record({**original, key: value})
+        for key, value in (("source", "docker.io/attacker/image@" + DIGEST), ("revision", "f" * 40),
+                           ("source_run_id", True), ("image", []), ("platforms", [{}]), ("target", "unused")):
+            with self.subTest(key=key), self.assertRaises(ValueError): validate_record({**original, key: value})
 
-    def test_conflicting_targets_or_unknown_manual_selection_fail(self):
+    def test_selection_is_a_source_filter(self):
         value, _ = record()
         request = to_request(value)
         self.assertEqual(select_requests([request, request], "go-contract-tools"), [request])
-        with self.assertRaises(ValueError):
-            select_requests([request, SyncRequest(Image("docker.io/library/node:24", request.image.target))])
-        with self.assertRaises(ValueError):
-            select_requests([request], "unknown")
+        with self.assertRaises(ValueError): select_requests([request], "unknown")
 
 
 class PassiveDeliveryTests(unittest.TestCase):
@@ -188,7 +193,7 @@ class PassiveDeliveryTests(unittest.TestCase):
         github = Mock()
         github.pages.return_value = [{"tag_name": value["release_tag"], "draft": False}]
         github.release_record.return_value = value
-        selected = plan(github, "schedule", {}, value["target"])
+        selected = plan(github, "schedule", {}, value["source"])
         self.assertEqual(selected, [to_request(value)])
 
 
@@ -215,7 +220,7 @@ class PublicationTests(unittest.TestCase):
         github.request = Mock()
         self.assertEqual(github.save_record(value), {"id": 7})
         with self.assertRaisesRegex(ValueError, "immutable"):
-            github.save_record({**value, "acr_digest": DIGEST})
+            github.save_record({**value, "source_run_id": 456})
         github.request.assert_not_called()
 
     def test_github_redirect_drops_credentials_outside_api_host(self):
@@ -228,49 +233,6 @@ class PublicationTests(unittest.TestCase):
             redirect.redirect_request(request, None, 302, "", {}, "http://blob.example/file")
 
 
-class DeliveryEngineTests(unittest.TestCase):
-    def test_owned_runtime_index_skip_never_reads_upstream(self):
-        value, _ = record()
-        request = to_request(value)
-        registry = Mock()
-        registry.inspect.return_value = request.expected_digest
-        self.assertEqual(synchronize(request.image, "acr/ns", registry,
-                         expected_digest=request.expected_digest, runtime_manifest=request.runtime_manifest),
-                         ("unchanged", request.expected_digest))
-        registry.inspect.assert_called_once_with("acr/ns/" + value["target"], destination=True)
-        registry.copy.assert_not_called()
-
-    def test_recorded_index_bytes_are_reused_and_source_tampering_is_detected(self):
-        value, raw = record()
-        request = to_request(value)
-        registry = Mock(manifests={request.image.pull_reference: raw})
-        registry.inspect.return_value = manifest_digest(raw)
-        self.assertEqual(resolve_image(request.image, registry, runtime_manifest=request.runtime_manifest),
-                         (request.expected_digest, request.runtime_manifest))
-        with self.assertRaises(ValueError):
-            resolve_image(request.image, registry, runtime_manifest=b'{"manifests":[]}')
-
-    def test_historical_single_platform_wrapper_is_preserved_exactly(self):
-        runtime = {"digest": DIGEST}
-        raw = json.dumps({"manifests": [runtime, {"digest": "sha256:" + "c" * 64,
-                           "annotations": {"vnd.docker.reference.type": "attestation-manifest"}}]}).encode()
-        image = Image("ghcr.io/owner/image@" + manifest_digest(raw), "owned:old")
-        registry = Mock(manifests={image.pull_reference: raw})
-        registry.inspect.return_value = DIGEST
-        self.assertEqual(resolve_image(image, registry, preserve_index=True), (manifest_digest(raw), None))
-
-    def test_failures_do_not_hide_other_results_and_credentials_are_redacted(self):
-        requests = [SyncRequest(Image("docker.io/library/nginx:latest", "nginx:latest")),
-                    SyncRequest(Image("docker.io/library/redis:7", "redis:7"))]
-        secrets = {"ACR_USERNAME": "user", "ACR_PASSWORD": "password", "ACR_REGISTRY": "acr.example", "ACR_NAMESPACE": "namespace"}
-        with tempfile.TemporaryDirectory() as directory, patch("mirror_acr.credentials", return_value=secrets), \
-                patch.object(Registry, "login"), patch("mirror_acr.synchronize", side_effect=[RuntimeError("password"), ("unchanged", DIGEST)]), \
-                patch("sys.stderr", new_callable=io.StringIO) as stderr:
-            report = pathlib.Path(directory) / "report.json"
-            self.assertEqual(run_requests(requests, report_path=report), 1)
-            self.assertNotIn("password", stderr.getvalue())
-            self.assertEqual([r["status"] for r in json.loads(report.read_text())], ["failed", "unchanged"])
-            self.assertNotIn("acr.example", report.read_text())
 
 
 def workflow(name):
@@ -313,7 +275,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_acr_passively_listens_and_all_uploads_use_one_queue(self):
         mirror = workflow("mirror-acr.yml")
         self.assertEqual(mirror["on"]["workflow_run"], {"workflows": ["Publish"], "types": ["completed"]})
-        self.assertEqual(set(mirror["on"]["push"]["paths"]), {"mirrors/images.txt", "releases/imported.json"})
+        self.assertEqual(set(mirror["on"]["push"]["paths"]), {"mirrors/images.txt"})
         self.assertNotIn("pull_request", mirror["on"])
         sync = mirror["jobs"]["sync"]
         self.assertIn("conclusion == 'success'", sync["if"])

@@ -2,7 +2,10 @@
   "schema": 1,
   "source_repository": "wilksu/dev-tool-images",
   "inventory_schema": "catalog/v1/inventory.schema.json",
-  "legacy_v1_images": ["go-contract-tools", "playwright-client-tools"],
+  "legacy_v1_images": [
+    "go-contract-tools",
+    "playwright-client-tools"
+  ],
   "shared_build_inputs": [
     "catalog/images.json",
     "scripts/image_config.py",
@@ -15,28 +18,39 @@
   "images": {
     "go-contract-tools": {
       "driver": "inventory",
-      "platforms": ["linux/amd64", "linux/arm64"],
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
       "fixture": "fixtures/contract",
-      "inputs": ["images/go-contract-tools/**", "fixtures/contract/**"],
-      "acr_copy_mode": "runtime-only"
+      "inputs": [
+        "images/go-contract-tools/**",
+        "fixtures/contract/**"
+      ]
     },
     "playwright-client-tools": {
       "driver": "inventory",
-      "platforms": ["linux/amd64", "linux/arm64"],
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
       "fixture": "fixtures/playwright",
-      "inputs": ["images/playwright-client-tools/**", "fixtures/playwright/**"],
-      "acr_copy_mode": "runtime-only"
+      "inputs": [
+        "images/playwright-client-tools/**",
+        "fixtures/playwright/**"
+      ]
     },
     "android-go-tools": {
       "driver": "android",
-      "platforms": ["linux/amd64"],
+      "platforms": [
+        "linux/amd64"
+      ],
       "fixture": "fixtures/android-go",
       "inputs": [
         "images/android-go-tools/**",
         "fixtures/android-go/**",
         "scripts/verify_android_image.sh"
-      ],
-      "acr_copy_mode": "runtime-only"
+      ]
     }
   }
 }

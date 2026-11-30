@@ -1,18 +1,158 @@
-"""Exercise skip, update, failure and manifest-preservation behavior without credentials."""
-
-import pathlib
+"""Transport safety and content-addressed, directly tagged manifest graph tests."""
 import json
+import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
-
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-from mirror_acr import Image, Registry, check_mirror, manifest_digest, read_images, runtime_index, source_digest, synchronize
+from mirror_acr import Image, Registry, content_tag, manifest_digest, read_images, select_images, synchronize
 
 
-class MirrorTests(unittest.TestCase):
+def raw(value):
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def runtime(**extra):
+    return raw({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json"}, "layers": [], **extra})
+
+
+def descriptor(body, os="linux", arch="amd64", **extra):
+    return {"digest": manifest_digest(body), "size": len(body), "mediaType": json.loads(body)["mediaType"],
+            "platform": {"os": os, "architecture": arch}, **extra}
+
+
+def index(children):
+    return raw({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": children})
+
+
+class MemoryRegistry:
+    def __init__(self, source, destination=None):
+        self.source = {f"registry.example/ns/image@{manifest_digest(body)}": body for body in source}
+        self.destination = destination or {}
+        self.manifests, self.reads, self.copies = {}, [], []
+
+    def inspect(self, reference, *, destination=False):
+        self.reads.append((reference, destination))
+        body = (self.destination if destination else self.source).get(reference)
+        if body is None:
+            if destination: return None
+            raise RuntimeError("upstream unavailable")
+        self.manifests[reference] = body
+        return manifest_digest(body)
+
+    def copy(self, source, target):
+        body = self.source[source]
+        self.destination[target] = body
+        self.copies.append((manifest_digest(body), "runtime"))
+
+    def copy_index(self, body, target):
+        for item in json.loads(body)["manifests"]:
+            assert "acr.example/ns/mirror:" + content_tag(item["digest"]) in self.destination
+        self.destination[target] = body
+        self.copies.append((manifest_digest(body), "index"))
+
+    def platform(self, reference, *, destination=False):
+        body = json.loads((self.destination if destination else self.source)[reference])
+        return {"os": body.get("os", "linux"), "architecture": body.get("architecture", "amd64")}
+
+
+class ContentAddressedTests(unittest.TestCase):
+    def sync(self, body, others=(), destination=None, status_only=False):
+        registry = MemoryRegistry([body, *others], destination)
+        image = Image("registry.example/ns/image@" + manifest_digest(body))
+        results = synchronize(image, "acr.example/ns/mirror", registry, status_only=status_only)
+        return registry, results
+
+    def test_single_manifest_preserves_hash_and_has_no_alias(self):
+        body = runtime()
+        registry, results = self.sync(body)
+        digest = manifest_digest(body)
+        self.assertEqual(set(registry.destination), {"acr.example/ns/mirror:" + content_tag(digest)})
+        self.assertEqual(results[0]["digest"], digest)
+        self.assertEqual(results[0]["status"], "copied")
+
+    def test_plain_index_and_every_child_have_direct_tags_without_rewriting(self):
+        amd, arm = runtime(architecture="amd64"), runtime(architecture="arm64")
+        outer = index([descriptor(amd), descriptor(arm, arch="arm64")])
+        registry, results = self.sync(outer, [amd, arm])
+        self.assertEqual(registry.copies, [(manifest_digest(amd), "runtime"), (manifest_digest(arm), "runtime"), (manifest_digest(outer), "index")])
+        self.assertEqual(registry.destination["acr.example/ns/mirror:" + content_tag(manifest_digest(outer))], outer)
+        self.assertEqual(len(results), 3)
+
+    def test_proof_index_delivers_only_linux_runtimes_and_no_new_index(self):
+        amd, arm, win = [runtime(architecture=x) for x in ("amd64", "arm64", "windows")]
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(amd), descriptor(arm, arch="arm64"), descriptor(win, os="windows"),
+                       descriptor(proof, os="unknown", arch="unknown", annotations={"vnd.docker.reference.type": "attestation-manifest"})])
+        registry, results = self.sync(outer, [amd, arm, win])
+        self.assertEqual([r["digest"] for r in results], [manifest_digest(amd), manifest_digest(arm)])
+        self.assertTrue(all(kind == "runtime" for _, kind in registry.copies))
+
+    def test_empty_config_hidden_behind_valid_platform_is_detected(self):
+        body = runtime()
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(body), descriptor(proof)])
+        registry, results = self.sync(outer, [body, proof])
+        self.assertEqual(len(results), 1)
+        self.assertNotIn(manifest_digest(outer), [digest for digest, _ in registry.copies])
+
+    def test_all_linux_architectures_and_nested_clean_indexes_are_retained(self):
+        body = runtime()
+        nested = index([descriptor(body, arch="ppc64le")])
+        outer = index([descriptor(nested, arch="ppc64le")])
+        registry, results = self.sync(outer, [body, nested])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0]["platform"]["architecture"], "ppc64le")
+
+    def test_existing_plain_graph_survives_upstream_outage_and_skips_layers(self):
+        body = runtime()
+        outer = index([descriptor(body)])
+        destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(x)): x for x in (body, outer)}
+        registry, results = self.sync(outer, [], destination)
+        self.assertTrue(all(destination for _, destination in registry.reads))
+        self.assertFalse(registry.copies)
+        self.assertTrue(all(r["status"] == "unchanged" for r in results))
+
+    def test_existing_outer_does_not_hide_a_missing_direct_child_tag(self):
+        body = runtime()
+        outer = index([descriptor(body)])
+        destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(outer)): outer}
+        registry, results = self.sync(outer, [body], destination)
+        self.assertEqual([r["status"] for r in results], ["copied", "unchanged"])
+        self.assertEqual(len(registry.copies), 1)
+
+    def test_status_only_never_writes_even_when_missing(self):
+        registry, results = self.sync(runtime(), status_only=True)
+        self.assertEqual(results[0]["status"], "missing")
+        self.assertFalse(registry.copies)
+
+    def test_unknown_platform_without_descriptor_hint_is_not_a_runtime(self):
+        with self.assertRaisesRegex(ValueError, "no runnable"):
+            self.sync(runtime(os="unknown", architecture="unknown"))
+
+    def test_wrong_hash_tag_fails_without_overwrite(self):
+        body = runtime()
+        destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(body)): runtime(changed=True)}
+        with self.assertRaisesRegex(ValueError, "refusing overwrite"):
+            self.sync(body, destination=destination)
+
+    def test_list_is_source_only_and_selection_uses_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "images.txt"
+            path.write_text("docker.io/library/nginx:1 # pin\ndocker.io/library/nginx:1\n")
+            images = read_images(path)
+            self.assertEqual(len(images), 1)
+            self.assertEqual(select_images(images, "nginx"), images)
+            with self.assertRaises(ValueError): select_images(images, "nginx:legacy-alias")
+            for invalid in ("nginx", "docker.io/library/nginx:1 nginx:1", "docker.io/library/nginx:1 runtime-only"):
+                path.write_text(invalid)
+                with self.assertRaises(ValueError): read_images(path)
+
+
+class TransportTests(unittest.TestCase):
     def test_source_rate_limit_uses_same_digest_cache_without_rewriting_destination(self):
         digest = "sha256:" + "a" * 64
         source = f"docker://docker.io/aquasec/trivy@{digest}"
@@ -49,50 +189,6 @@ class MirrorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "source manifest digest"):
             registry.inspect("docker.io/library/alpine@sha256:" + "a" * 64)
 
-    def test_status_checks_never_copy_missing_or_existing_images(self):
-        digest = "sha256:" + "a" * 64
-        image = Image(f"docker.io/library/redis@{digest}", "redis:7.4-alpine")
-        for existing, expected in ((None, ("missing", "—")), (digest, ("present", digest))):
-            registry = Mock()
-            registry.inspect.return_value = existing
-            self.assertEqual(check_mirror(image, "acr/ns", registry), expected)
-            registry.inspect.assert_called_once_with("acr/ns/redis:7.4-alpine", destination=True)
-            registry.copy.assert_not_called()
-            registry.copy_runtime_index.assert_not_called()
-
-    def test_runtime_only_keeps_all_platform_manifests_and_is_idempotent(self):
-        platforms = [{"digest": "sha256:" + character * 64, "platform": {"os": "linux", "architecture": architecture}}
-                     for character, architecture in (("a", "amd64"), ("b", "arm64"))]
-        proof = {"digest": "sha256:" + "c" * 64, "annotations": {"vnd.docker.reference.type": "attestation-manifest"}}
-        original = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [*platforms, proof]}).encode()
-        filtered = runtime_index(original)
-        self.assertEqual(json.loads(filtered)["manifests"], platforms)
-        self.assertEqual(runtime_index(filtered), filtered)
-        registry = Mock()
-        source = "docker.io/moby/buildkit@sha256:" + "d" * 64
-        registry.manifests = {source: original}
-        registry.inspect.side_effect = [None, manifest_digest(original), manifest_digest(filtered)]
-        self.assertEqual(synchronize(Image(source, "buildkit:v1", True), "acr/ns", registry), ("copied", manifest_digest(filtered)))
-        registry.copy_runtime_index.assert_called_once_with("docker.io/moby/buildkit", filtered, "acr/ns/buildkit:v1")
-        registry.copy.assert_not_called()
-        registry.reset_mock()
-        registry.inspect.side_effect = [manifest_digest(filtered), manifest_digest(original)]
-        self.assertEqual(synchronize(Image(source, "buildkit:v1", True), "acr/ns", registry), ("unchanged", manifest_digest(filtered)))
-        registry.copy_runtime_index.assert_not_called()
-
-    def test_runtime_index_publication_reuses_existing_children_and_pushes_index_only(self):
-        digest = "sha256:" + "a" * 64
-        raw = json.dumps({"schemaVersion": 2, "manifests": [{"digest": digest}]}).encode()
-        registry = Registry(pathlib.Path("/tmp/auth.json"), {})
-        registry.inspect = Mock(return_value=digest)
-        registry.copy = Mock()
-        registry.run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
-        registry.copy_runtime_index("docker.io/moby/buildkit", raw, "acr/ns/buildkit:v1")
-        registry.inspect.assert_called_once_with(f"acr/ns/buildkit@{digest}", destination=True)
-        registry.copy.assert_not_called()
-        self.assertIn("index-only", registry.run.call_args.args)
-        self.assertIn("--preserve-digests", registry.run.call_args.args)
-
     def test_throttling_retries_with_backoff_but_authentication_does_not(self):
         throttled = subprocess.CompletedProcess([], 1, b"", b"TOOMANYREQUESTS: concurrent operation limit")
         success = subprocess.CompletedProcess([], 0, b"{}", b"")
@@ -118,75 +214,6 @@ class MirrorTests(unittest.TestCase):
             self.assertEqual(registry.run("inspect").returncode, 0)
             self.assertEqual(run.call_count, 2)
 
-    def test_pinned_sources_keep_digest_and_remove_tag_for_skopeo(self):
-        digest = "sha256:" + "a" * 64
-        for source in (f"docker.io/library/redis:7.4-alpine@{digest}", f"docker.io/library/redis@{digest}"):
-            with self.subTest(source=source):
-                image = Image(source, "redis:7.4-alpine")
-                self.assertEqual(image.repository, "docker.io/library/redis")
-                self.assertEqual(image.pull_reference, f"docker.io/library/redis@{digest}")
-                registry = Mock()
-                registry.inspect.side_effect = [None, digest, digest]
-                synchronize(image, "acr/ns", registry)
-                self.assertEqual(registry.inspect.call_args_list[1].args, (f"docker.io/library/redis@{digest}",))
-        image = Image("registry.example:5000/ns/image:tag", "image:tag")
-        self.assertEqual(image.repository, "registry.example:5000/ns/image")
-        self.assertEqual(image.pull_reference, image.source)
-
-    def test_existing_pinned_mirror_does_not_require_upstream_access(self):
-        digest = "sha256:" + "a" * 64
-        registry = Mock()
-        registry.inspect.return_value = digest
-        image = Image(f"docker.io/library/redis:7.4-alpine@{digest}", "redis:7.4-alpine")
-        self.assertEqual(synchronize(image, "acr/ns", registry), ("unchanged", digest))
-        registry.inspect.assert_called_once_with("acr/ns/redis:7.4-alpine", destination=True)
-        registry.copy.assert_not_called()
-
-    def test_single_platform_attestation_index_uses_the_runtime_digest(self):
-        runtime = {"digest": "sha256:" + "a" * 64, "platform": {"os": "linux", "architecture": "amd64"}}
-        attestation = {"digest": "sha256:" + "b" * 64, "annotations": {"vnd.docker.reference.type": "attestation-manifest"}}
-        raw = json.dumps({"manifests": [runtime, attestation]}).encode()
-        self.assertEqual(source_digest(raw), runtime["digest"])
-        multi_platform = json.dumps({"manifests": [runtime, {"digest": "sha256:" + "c" * 64, "platform": {"os": "linux", "architecture": "arm64"}}, attestation]}).encode()
-        self.assertEqual(source_digest(multi_platform), manifest_digest(multi_platform))
-
-    def test_list_supports_comments_and_rejects_unsafe_or_duplicate_targets(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = pathlib.Path(directory) / "images.txt"
-            path.write_text("# comment\ndocker.io/library/nginx:latest nginx:latest # tracked tag\n")
-            self.assertEqual(read_images(path), [Image("docker.io/library/nginx:latest", "nginx:latest")])
-            path.write_text("docker.io/moby/buildkit:v1 buildkit:v1 runtime-only\n")
-            self.assertEqual(read_images(path), [Image("docker.io/moby/buildkit:v1", "buildkit:v1", True)])
-            for text in (
-                "nginx nginx:latest\n",
-                "docker.io/library/nginx:latest other/path:latest\n",
-                "docker.io/library/nginx:latest nginx:latest arbitrary-option\n",
-                "docker.io/library/nginx:latest nginx:latest\ndocker.io/library/httpd:latest nginx:latest\n",
-            ):
-                path.write_text(text)
-                with self.assertRaises(ValueError):
-                    read_images(path)
-
-    def test_unchanged_image_is_not_copied(self):
-        registry = Mock()
-        registry.inspect.side_effect = ["sha256:abc", "sha256:abc"]
-        self.assertEqual(synchronize(Image("docker.io/library/nginx:latest", "nginx:latest"), "acr/ns", registry), ("unchanged", "sha256:abc"))
-        registry.copy.assert_not_called()
-
-    def test_missing_and_updated_images_copy_the_resolved_digest_and_verify(self):
-        for previous in (None, "sha256:old"):
-            with self.subTest(previous=previous):
-                registry = Mock()
-                registry.inspect.side_effect = ["sha256:new", previous, "sha256:new"]
-                self.assertEqual(synchronize(Image("docker.io/library/nginx:latest", "nginx:latest"), "acr/ns", registry), ("copied", "sha256:new"))
-                registry.copy.assert_called_once_with("docker.io/library/nginx@sha256:new", "acr/ns/nginx:latest")
-
-    def test_digest_mismatch_fails(self):
-        registry = Mock()
-        registry.inspect.side_effect = ["sha256:new", None, "sha256:wrong"]
-        with self.assertRaisesRegex(RuntimeError, "destination digest"):
-            synchronize(Image("docker.io/library/nginx:latest", "nginx:latest"), "acr/ns", registry)
-
     def test_only_explicit_not_found_is_treated_as_missing(self):
         registry = Registry(pathlib.Path("/tmp/auth.json"), {"ACR_PASSWORD": "sensitive-password"})
         for error in (b"manifest unknown", b"MANIFEST_UNKNOWN", b"name unknown"):
@@ -200,17 +227,6 @@ class MirrorTests(unittest.TestCase):
                 registry.inspect("acr/ns/nginx:latest", destination=True)
             self.assertNotIn("sensitive-password", str(caught.exception))
 
-    def test_raw_index_digest_and_copy_flags_preserve_all_platforms(self):
-        raw = b'{"schemaVersion":2,"manifests":[]}'
-        registry = Registry(pathlib.Path("/tmp/auth.json"), {})
-        registry.run = Mock(return_value=subprocess.CompletedProcess([], 0, raw, b""))
-        self.assertEqual(registry.inspect("docker.io/library/nginx:latest"), manifest_digest(raw))
-        registry.copy("docker.io/library/nginx@sha256:abc", "acr/ns/nginx:latest")
-        arguments = registry.run.call_args.args
-        self.assertIn("--all", arguments)
-        self.assertIn("--preserve-digests", arguments)
-        self.assertIn("--src-no-creds", arguments)
-
     def test_subprocesses_do_not_inherit_secrets_and_password_uses_stdin(self):
         secrets = {"ACR_USERNAME": "test-user", "ACR_PASSWORD": "test-password", "ACR_REGISTRY": "test.example", "ACR_NAMESPACE": "test-ns"}
         with patch.dict("os.environ", secrets), patch("subprocess.run") as run:
@@ -221,7 +237,3 @@ class MirrorTests(unittest.TestCase):
             self.assertNotIn("test-password", arguments[0])
             self.assertEqual(options["input"], b"test-password")
             self.assertTrue(set(secrets).isdisjoint(options["env"]))
-
-
-if __name__ == "__main__":
-    unittest.main()

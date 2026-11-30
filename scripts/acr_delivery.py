@@ -14,18 +14,12 @@ import zipfile
 
 from github_api import GitHub
 from image_config import ROOT, load_catalog
-from mirror_acr import SECRET_NAMES, SyncRequest, read_images, run_requests
-from release_records import load_imports, to_request, validate_record
+from mirror_acr import SECRET_NAMES, Image, read_images, run_requests, select_images
+from release_records import to_request, validate_record
 
 
-def external_requests(path: pathlib.Path = ROOT / "mirrors/images.txt") -> list[SyncRequest]:
-    catalog = load_catalog()
-    images = read_images(path)
-    for image in images:
-        if (image.repository.startswith(f"ghcr.io/{catalog['source_repository']}/")
-                or image.target.split(":", 1)[0] in catalog["images"]):
-            raise ValueError("owned tool images belong to generated release records, not the external list")
-    return [SyncRequest(image) for image in images]
+def external_requests(path: pathlib.Path = ROOT / "mirrors/images.txt") -> list[Image]:
+    return read_images(path)
 
 
 def notification_record(raw: bytes, run_id: int) -> dict:
@@ -77,8 +71,7 @@ def published_records(github: GitHub) -> list[dict]:
         if release.get("draft") or not release["tag_name"].startswith(prefixes):
             continue
         record = github.release_record(release)
-        # Historical releases without a generated record are represented by
-        # imported.json. Do not invent a new intent from an arbitrary Git tag.
+        # Historical sources without generated records live in the source list. Do not invent a new intent from an arbitrary Git tag.
         if record is None:
             continue
         validate_record(record, catalog)
@@ -88,30 +81,16 @@ def published_records(github: GitHub) -> list[dict]:
     return records
 
 
-def select_requests(requests: list[SyncRequest], selection: str = "") -> list[SyncRequest]:
-    unique = {}
-    for request in requests:
-        target = request.image.target
-        if target in unique and unique[target] != request:
-            raise ValueError(f"conflicting delivery intents for {target}")
-        unique[target] = request
-    requests = list(unique.values())
-    if not selection:
-        return requests
-    requested = {part.strip() for part in selection.split(",") if part.strip()}
-    known = {key for request in requests for key in (request.image.target, request.image.target.split(":", 1)[0])}
-    if not requested or requested - known:
-        raise ValueError("unknown or empty ACR target selection")
-    return [request for request in requests if requested.intersection(
-        (request.image.target, request.image.target.split(":", 1)[0]))]
+def select_requests(requests: list[Image], selection: str = "") -> list[Image]:
+    return select_images(requests, selection)
 
 
-def plan(github: GitHub, event_name: str, event: dict, selection: str = "") -> list[SyncRequest]:
+def plan(github: GitHub, event_name: str, event: dict, selection: str = "") -> list[Image]:
     if event_name == "workflow_run":
         return [to_request(completed_record(github, int(event["workflow_run"]["id"])))]
     if event_name not in {"push", "schedule", "workflow_dispatch"}:
         raise ValueError("unsupported ACR trigger")
-    requests = external_requests() + [to_request(record) for record in load_imports()]
+    requests = external_requests()
     if event_name != "push":
         requests.extend(to_request(record) for record in published_records(github))
     return select_requests(requests, selection)
@@ -122,8 +101,8 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="validate local intents without credentials or network")
     args = parser.parse_args()
     if args.check:
-        requests = select_requests(external_requests() + [to_request(record) for record in load_imports()])
-        print(f"Validated {len(requests)} external and imported delivery intents")
+        requests = select_requests(external_requests())
+        print(f"Validated {len(requests)} source references")
         return 0
     catalog = load_catalog()
     if os.environ["GITHUB_REPOSITORY"] != catalog["source_repository"] or os.environ["GITHUB_REF"] != "refs/heads/master":
