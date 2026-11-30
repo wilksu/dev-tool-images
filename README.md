@@ -265,8 +265,15 @@ Each source logs its position, manifest count and elapsed time, and checkpoints
 its result so a later interruption does not discard completed-source diagnostics.
 
 All upload entry points share `acr-delivery`, with `queue: max` and cancellation
-disabled. Images and platform manifests are processed serially; Skopeo's default
+disabled. Each source first checks metadata with at most four workers; that
+phase finishes before the single complete-image copy begins. Skopeo's default
 six concurrent blob transfers leave room below the requested ten-operation limit.
+Destination manifest reads reuse a scoped bearer token. After a complete copy,
+child tags are published by PUT of the original manifest bytes, then read back
+and hash-checked; this path makes no blob requests and never re-enters layer
+copy just to add a tag. Registry credentials only reach the configured registry
+or its region's Aliyun token service; redirects are refused. Status-only runs
+request pull scope and cannot publish through the manifest client.
 Temporary failures use four outer attempts with backoff/jitter and transport
 retries; each copy attempt has a ten-minute timeout. Per-source failures do not
 stop the remaining sources, and reruns reuse matching hash tags. Immutable Docker

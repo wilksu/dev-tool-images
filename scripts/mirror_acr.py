@@ -16,6 +16,10 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
+
+from registry_http import RegistryHTTP, RegistryHTTPError
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -108,11 +112,12 @@ def destination_manifest_rejected(error: str) -> bool:
 
 
 class Registry:
-    def __init__(self, authfile: pathlib.Path, secrets: dict[str, str]):
+    def __init__(self, authfile: pathlib.Path, secrets: dict[str, str], *, read_only: bool = False):
         self.authfile = authfile
         self.secrets = secrets
         self.manifests: dict[str, bytes] = {}
         self.use_dockerhub_cache = False
+        self.metadata = RegistryHTTP(secrets, read_only=read_only) if all(secrets.get(name) for name in SECRET_NAMES) else None
         # Credentials are passed only to login, never inherited by copy/inspect.
         self.environment = {key: value for key, value in os.environ.items() if key not in PROCESS_SECRET_NAMES}
 
@@ -179,6 +184,12 @@ class Registry:
         self.require_success(result)
 
     def inspect(self, reference: str, *, destination: bool = False) -> str | None:
+        if destination and self.metadata is not None:
+            raw = self.metadata.inspect(reference)
+            if raw is None:
+                return None
+            self.manifests[reference] = raw
+            return manifest_digest(raw)
         authentication = ["--authfile", str(self.authfile)] if destination else ["--no-creds"]
         result = self.run("inspect", "--raw", "--retry-times", "3", *authentication, f"docker://{reference}")
         if result.returncode:
@@ -216,6 +227,18 @@ class Registry:
                               f"dir:{directory}", f"docker://{destination}", timeout=600)
             self.require_copy_success(result)
 
+    def tag_manifest(self, raw: bytes, destination: str) -> bool:
+        if self.metadata is None:
+            return False
+        try:
+            self.metadata.tag(raw, destination)
+        except RegistryHTTPError as error:
+            message = self.redact("writing manifest: " + str(error))
+            if destination_manifest_rejected(message):
+                raise ManifestRejected(message) from None
+            raise RuntimeError(message) from None
+        return True
+
     def platform(self, reference: str, *, destination: bool = False) -> dict:
         authentication = ["--authfile", str(self.authfile)] if destination else ["--no-creds"]
         result = self.run("inspect", "--config", "--retry-times", "3", *authentication, f"docker://{reference}")
@@ -251,12 +274,14 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
     """Resolve metadata only; prefer an existing content tag during upstream outages."""
     root_digest = image.source.split("@", 1)[1] if "@" in image.source else registry.inspect(image.pull_reference)
     visited = []
+    visited_lock = Lock()
 
     def visit(digest: str, descriptor: dict, depth: int = 0) -> Manifest:
         tag = content_tag(digest)
-        if depth > 8 or len(visited) >= 1000:
-            raise ValueError("excessive manifest graph")
-        visited.append(digest)
+        with visited_lock:
+            if depth > 8 or len(visited) >= 1000:
+                raise ValueError("excessive manifest graph")
+            visited.append(digest)
         platform = descriptor.get("platform") or {}
         auxiliary = excluded(descriptor)
         target = f"{destination}:{tag}"
@@ -276,7 +301,13 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
         if "manifests" in value:
             if not isinstance(value["manifests"], list) or not value["manifests"]:
                 raise ValueError("empty or invalid image index")
-            children = [visit(child["digest"], child, depth + 1) for child in value["manifests"]]
+            if depth == 0:
+                # Metadata only: at most four concurrent requests. The pool is
+                # joined before the single Skopeo copy (six blob transfers).
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    children = list(pool.map(lambda child: visit(child["digest"], child, depth + 1), value["manifests"]))
+            else:
+                children = [visit(child["digest"], child, depth + 1) for child in value["manifests"]]
             return Manifest(digest, raw, not auxiliary and all(child.clean for child in children), platform, children, bool(existing))
         config = value.get("config") or {}
         if not isinstance(config, dict):
@@ -294,6 +325,7 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
 
 
 def synchronize(image: Image, destination: str, registry: Registry, *, status_only: bool = False) -> list[dict]:
+    started = time.monotonic()
     root = resolve_graph(image, destination, registry)
     nodes = {}
     def collect(node):
@@ -303,16 +335,19 @@ def synchronize(image: Image, destination: str, registry: Registry, *, status_on
     collect(root)
     if not any(node.clean and not node.children for node in nodes.values()):
         raise ValueError("source has no runnable manifests")
+    print(f"Manifest graph checked: {len(nodes)} manifests; {time.monotonic() - started:.1f}s", flush=True)
     outer_accepted = root.exists
     outer_copied = False
     outer_rejected = False
     if root.children and not root.exists and not status_only:
         print(f"Trying complete original index mirror:{content_tag(root.digest)}", flush=True)
         try:
+            copying = time.monotonic()
             registry.copy(f"{image.repository}@{root.digest}", f"{destination}:{content_tag(root.digest)}")
             if registry.inspect(f"{destination}:{content_tag(root.digest)}", destination=True) != root.digest:
                 raise RuntimeError("destination digest does not match its content tag")
             outer_accepted = outer_copied = True
+            print(f"Complete original index stored and verified; {time.monotonic() - copying:.1f}s", flush=True)
         except ManifestRejected as error:
             outer_rejected = True
             reason = registry.redact(str(error))
@@ -339,9 +374,11 @@ def synchronize(image: Image, destination: str, registry: Registry, *, status_on
             print(f"Omitting index mirror:{tag}: a child manifest was rejected", flush=True)
             continue
         if not existing and not status_only:
-            print(f"Copying {image.repository}@{node.digest} -> mirror:{tag}", flush=True)
+            print(f"Publishing content tag mirror:{tag}", flush=True)
             try:
-                if node.children:
+                if outer_accepted and registry.tag_manifest(node.raw, target):
+                    print("Tagged original manifest bytes only; no blob transfer", flush=True)
+                elif node.children:
                     registry.copy_index(node.raw, target)
                 else:
                     registry.copy(f"{image.repository}@{node.digest}", target)
@@ -396,7 +433,7 @@ def run_requests(images: list[Image], *, status_only: bool = False, report_path:
                        f"Checked at {datetime.now(timezone.utc).isoformat(timespec='seconds')}.\n\n"
                        "| Source | Content tag | Result |\n| --- | --- | --- |\n")
         with tempfile.TemporaryDirectory(prefix="acr-auth-") as directory:
-            registry = Registry(pathlib.Path(directory) / "auth.json", secrets)
+            registry = Registry(pathlib.Path(directory) / "auth.json", secrets, read_only=status_only)
             registry.login()
             for number, image in enumerate(images, 1):
                 started = time.monotonic()

@@ -41,6 +41,9 @@ class MemoryRegistry:
     def redact(self, value):
         return value
 
+    def tag_manifest(self, body, target):
+        return False
+
     def reject_graph(self, body):
         if manifest_digest(body) in self.rejected:
             raise ManifestRejected("writing manifest: manifest invalid")
@@ -163,6 +166,22 @@ class ContentAddressedTests(unittest.TestCase):
         self.assertTrue(all(destination for _, destination in registry.reads))
         self.assertFalse(registry.copies)
         self.assertEqual([m["status"] for m in result], ["unchanged"] * 3)
+
+    def test_accepted_outer_tags_children_without_reentering_layer_copy(self):
+        body = runtime()
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(body), descriptor(proof, os="unknown", arch="unknown")])
+        registry = MemoryRegistry([body, proof, outer])
+        tagged = []
+        def manifest_only(raw, target):
+            registry.destination[target] = raw
+            tagged.append(manifest_digest(raw))
+            return True
+        registry.tag_manifest = manifest_only
+        result = synchronize(Image("registry.example/ns/image@" + manifest_digest(outer)), "acr.example/ns/mirror", registry)
+        self.assertEqual(registry.copies, [(manifest_digest(outer), "all")])
+        self.assertEqual(tagged, [manifest_digest(body), manifest_digest(proof)])
+        self.assertTrue(all(m["status"] == "copied" for m in result))
 
     def test_read_only_reports_missing_outer_and_attachment_without_copying(self):
         body = runtime()
