@@ -27,10 +27,37 @@ permissions:
   actions: read
 
 jobs:
-  sync:
+  plan:
     if: >-
       github.repository == 'wilksu/dev-tool-images' && github.ref == 'refs/heads/master' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_sources: ${{ steps.plan.outputs.has_sources }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Validate source intents and create serial groups
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_IMAGES: ${{ inputs.images }}
+        run: python3 scripts/acr_delivery.py --plan
+
+  sync:
+    name: ${{ inputs.check_only && 'Check' || 'Sync' }} source group ${{ matrix.group }}
+    needs: plan
+    if: >-
+      github.repository == 'wilksu/dev-tool-images' && github.ref == 'refs/heads/master' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') &&
+      needs.plan.outputs.has_sources == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     concurrency:
@@ -53,12 +80,13 @@ jobs:
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
           MIRROR_IMAGES: ${{ inputs.images }}
           MIRROR_STATUS_ONLY: ${{ inputs.check_only }}
-        run: python3 -u scripts/acr_delivery.py
+          MIRROR_SOURCES: ${{ toJSON(matrix.sources) }}
+        run: python3 -u scripts/acr_delivery.py --batch-json "$MIRROR_SOURCES"
       - name: Retain source-to-target digest results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: acr-results
+          name: acr-results-${{ matrix.group }}
           path: ${{ runner.temp }}/acr-results.json
           if-no-files-found: ignore
           retention-days: 90

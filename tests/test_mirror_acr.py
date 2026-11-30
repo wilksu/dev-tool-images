@@ -88,7 +88,8 @@ class ContentAddressedTests(unittest.TestCase):
         proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
         outer = index([descriptor(amd), descriptor(arm, arch="arm64"), descriptor(win, os="windows"),
                        descriptor(proof, os="unknown", arch="unknown", annotations={"vnd.docker.reference.type": "attestation-manifest"})])
-        registry, results = self.sync(outer, [amd, arm, win])
+        # A filtered Linux delivery must not even require Windows metadata.
+        registry, results = self.sync(outer, [amd, arm])
         self.assertEqual([r["digest"] for r in results], [manifest_digest(amd), manifest_digest(arm)])
         self.assertTrue(all(kind == "runtime" for _, kind in registry.copies))
 
@@ -108,12 +109,22 @@ class ContentAddressedTests(unittest.TestCase):
         self.assertEqual(len(results), 3)
         self.assertEqual(results[0]["platform"]["architecture"], "ppc64le")
 
+    def test_filtered_root_keeps_clean_nested_entrypoints_with_all_children_tagged(self):
+        body = runtime()
+        nested = index([descriptor(body)])
+        proof = runtime(config={"mediaType": "application/vnd.oci.empty.v1+json"})
+        outer = index([descriptor(nested), descriptor(proof, os="unknown", arch="unknown")])
+        registry, results = self.sync(outer, [body, nested])
+        self.assertEqual([v["digest"] for v in results], [manifest_digest(body), manifest_digest(nested)])
+        self.assertNotIn(manifest_digest(outer), [digest for digest, _ in registry.copies])
+
     def test_existing_plain_graph_survives_upstream_outage_and_skips_layers(self):
         body = runtime()
         outer = index([descriptor(body)])
         destination = {"acr.example/ns/mirror:" + content_tag(manifest_digest(x)): x for x in (body, outer)}
         registry, results = self.sync(outer, [], destination)
         self.assertTrue(all(destination for _, destination in registry.reads))
+        self.assertEqual(len(registry.reads), 2)
         self.assertFalse(registry.copies)
         self.assertTrue(all(r["status"] == "unchanged" for r in results))
 
@@ -185,6 +196,13 @@ class ContentAddressedTests(unittest.TestCase):
             for invalid in ("nginx", "docker.io/library/nginx:1 nginx:1", "docker.io/library/nginx:1 runtime-only"):
                 path.write_text(invalid)
                 with self.assertRaises(ValueError): read_images(path)
+
+    def test_source_alias_filter_is_applied_before_digest_deduplication(self):
+        digest = "sha256:" + "a" * 64
+        first = Image("docker.io/library/nginx:first@" + digest)
+        second = Image("docker.io/library/nginx:second@" + digest)
+        self.assertEqual(select_images([first, second], first.source), [first])
+        self.assertEqual(len(select_images([first, second])), 1)
 
 
 class TransportTests(unittest.TestCase):

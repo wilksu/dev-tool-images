@@ -195,6 +195,7 @@ class Manifest:
     clean: bool
     platform: dict
     children: list
+    exists: bool = False
 
 
 def excluded(descriptor: dict) -> bool:
@@ -215,13 +216,13 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
     root_digest = image.source.split("@", 1)[1] if "@" in image.source else registry.inspect(image.pull_reference)
     visited = []
 
-    def visit(digest: str, descriptor: dict, depth: int = 0) -> Manifest:
+    def visit(digest: str, descriptor: dict, depth: int = 0, linux_only: bool = False) -> Manifest:
         tag = content_tag(digest)
         if depth > 8 or len(visited) >= 1000:
             raise ValueError("excessive manifest graph")
         visited.append(digest)
         platform = descriptor.get("platform") or {}
-        if excluded(descriptor):
+        if excluded(descriptor) or (linux_only and platform.get("os") not in {None, "linux"}):
             return Manifest(digest, None, False, platform, [])
         target = f"{destination}:{tag}"
         existing = registry.inspect(target, destination=True)
@@ -241,8 +242,9 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
         if "manifests" in value:
             if not isinstance(value["manifests"], list) or not value["manifests"]:
                 raise ValueError("empty or invalid image index")
-            children = [visit(child["digest"], child, depth + 1) for child in value["manifests"]]
-            return Manifest(digest, raw, all(child.clean for child in children), platform, children)
+            filtered = linux_only or any(excluded(child) for child in value["manifests"])
+            children = [visit(child["digest"], child, depth + 1, filtered) for child in value["manifests"]]
+            return Manifest(digest, raw, all(child.clean for child in children), platform, children, bool(existing))
         config = value.get("config") or {}
         if not isinstance(config, dict):
             raise ValueError("invalid image config descriptor")
@@ -253,26 +255,29 @@ def resolve_graph(image: Image, destination: str, registry: Registry) -> Manifes
             platform = registry.platform(reference, destination=bool(existing))
             clean = (platform.get("os") not in {None, "", "unknown"}
                      and platform.get("architecture") not in {None, "", "unknown"})
-        return Manifest(digest, raw, clean, platform, [])
+        return Manifest(digest, raw, clean, platform, [], bool(existing))
 
     return visit(root_digest, {})
 
 
 def delivery_manifests(root: Manifest, image: Image, registry: Registry) -> list[Manifest]:
     result = []
+    retained = set()
 
     def collect(node: Manifest, all_platforms: bool):
         if node.children:
             for child in node.children:
                 collect(child, all_platforms)
-            if all_platforms:
+            if node.clean and all(child.digest in retained for child in node.children):
                 result.append(node)
+                retained.add(node.digest)
         elif node.clean:
             if not all_platforms:
                 platform = node.platform or registry.platform(f"{image.repository}@{node.digest}")
                 if platform.get("os") != "linux" or platform.get("architecture") in {None, "", "unknown"}:
                     return
             result.append(node)
+            retained.add(node.digest)
     collect(root, root.clean)
     if not result:
         raise ValueError("source has no runnable manifests")
@@ -286,9 +291,9 @@ def synchronize(image: Image, destination: str, registry: Registry, *, status_on
     for node in unique.values():
         tag = content_tag(node.digest)
         target = f"{destination}:{tag}"
-        existing = registry.inspect(target, destination=True)
-        if existing is not None and existing != node.digest:
-            raise ValueError(f"content tag {tag} points to a different digest; refusing overwrite")
+        # resolve_graph already verified this tag. All writers share one lock;
+        # avoid repeating the same authenticated metadata request here.
+        existing = node.exists
         status = "present" if status_only and existing else "unchanged" if existing else "missing"
         if not existing and not status_only:
             print(f"Copying {image.repository}@{node.digest} -> mirror:{tag}", flush=True)
@@ -325,6 +330,7 @@ def credentials() -> dict[str, str]:
 
 def run_requests(images: list[Image], *, status_only: bool = False, report_path: pathlib.Path | None = None) -> int:
     results = []
+    images = list(dict.fromkeys(images))
     if images:
         secrets = credentials()
         destination = f"{secrets['ACR_REGISTRY']}/{secrets['ACR_NAMESPACE']}/{MIRROR_REPOSITORY}"
@@ -334,7 +340,9 @@ def run_requests(images: list[Image], *, status_only: bool = False, report_path:
         with tempfile.TemporaryDirectory(prefix="acr-auth-") as directory:
             registry = Registry(pathlib.Path(directory) / "auth.json", secrets)
             registry.login()
-            for image in dict.fromkeys(images):
+            for number, image in enumerate(images, 1):
+                started = time.monotonic()
+                print(f"[{number}/{len(images)}] Checking {image.source}", flush=True)
                 try:
                     manifests = synchronize(image, destination, registry, status_only=status_only)
                     results.append({"source": image.source, "status": "ok", "manifests": manifests})
@@ -342,22 +350,29 @@ def run_requests(images: list[Image], *, status_only: bool = False, report_path:
                     print(f"{image.source}: FAILED: {registry.redact(str(error))}", file=sys.stderr, flush=True)
                     append_summary(f"| `{image.source}` | — | FAILED; see step log |\n")
                     results.append({"source": image.source, "status": "failed", "manifests": []})
+                print(f"[{number}/{len(images)}] {results[-1]['status']}; "
+                      f"{len(results[-1]['manifests'])} manifests; {time.monotonic() - started:.1f}s", flush=True)
+                # Keep completed-source results even if a later transfer is
+                # cancelled or times out. This file is diagnostic, never a
+                # consumer lookup table.
+                if report_path is not None:
+                    report_path.write_text(json.dumps(results, indent=2) + "\n")
     if report_path is not None:
         report_path.write_text(json.dumps(results, indent=2) + "\n")
     return int(any(result["status"] == "failed" for result in results))
 
 
 def select_images(images: list[Image], selection: str = "") -> list[Image]:
-    images = list({image.pull_reference: image for image in images}.values())
     if not selection:
-        return images
+        return list({image.pull_reference: image for image in images}.values())
     requested = {part.strip() for part in selection.split(",") if part.strip()}
     def keys(image):
         return {image.source, image.pull_reference, image.repository, image.repository.rsplit("/", 1)[-1]}
     known = set().union(*(keys(image) for image in images)) if images else set()
     if not requested or requested - known:
         raise ValueError("unknown or empty source selection")
-    return [image for image in images if requested.intersection(keys(image))]
+    selected = [image for image in images if requested.intersection(keys(image))]
+    return list({image.pull_reference: image for image in selected}.values())
 
 
 def main() -> int:

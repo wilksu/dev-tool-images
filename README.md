@@ -211,6 +211,7 @@ Delivery inspects manifest metadata before any copy:
   runtime manifests are copied individually under their original hash tags,
   including additional architectures such as ppc64le. Nested indexes are walked;
   proof descriptors and Windows entries in this filtered branch are excluded.
+  An original clean nested index is retained only if all its children are tagged.
   No replacement index is synthesized. Owned tool images follow the same rules.
 
 This applies the strict requirement that each stored image manifest/index has
@@ -243,6 +244,13 @@ Keep the four existing repository Actions Secrets: `ACR_USERNAME`, `ACR_PASSWORD
 new secret is needed. The ACR RAM account must have pull/push access to this
 repository; pre-create it as **private**, or use the namespace's private automatic
 creation setting. Delivery never changes visibility or uses management APIs.
+
+The trusted planner groups at most four sources per job, without registry
+credentials. Jobs run one at a time and retain a separate diagnostic report;
+completed-job logs are available even while later groups are still running.
+Failed groups can be retried independently with GitHub's **Re-run failed jobs**.
+Each source logs its position, manifest count and elapsed time, and checkpoints
+its result so a later interruption does not discard completed-source diagnostics.
 
 All upload entry points share `acr-delivery`, with `queue: max` and cancellation
 disabled. Images and platform manifests are processed serially; Skopeo's default

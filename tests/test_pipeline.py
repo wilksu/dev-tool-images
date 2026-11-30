@@ -14,7 +14,7 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from acr_delivery import completed_record, external_requests, notification_record, plan, select_requests
+from acr_delivery import batches, completed_record, external_requests, notification_record, plan, select_requests
 from change_plan import catalog_build_changed, changed_paths, plan_changes
 from github_api import GitHub, SafeRedirect
 from image_config import ci_matrix, legacy_catalog, load_catalog
@@ -103,6 +103,12 @@ class RoutingTests(unittest.TestCase):
 
 
 class RecordTests(unittest.TestCase):
+    def test_groups_cover_each_source_once_and_bound_job_size(self):
+        sources = external_requests()
+        groups = batches(sources)["include"]
+        self.assertEqual(len(groups), 13)
+        self.assertTrue(all(1 <= len(g["sources"]) <= 4 for g in groups))
+        self.assertEqual([s for group in groups for s in group["sources"]], [s.source for s in sources])
     def test_source_list_preserves_all_52_sources(self):
         images = external_requests()
         self.assertEqual(len(images), 52)
@@ -278,6 +284,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(set(mirror["on"]["push"]["paths"]), {"mirrors/images.txt"})
         self.assertNotIn("pull_request", mirror["on"])
         sync = mirror["jobs"]["sync"]
+        self.assertEqual(sync["needs"], "plan")
+        self.assertEqual(sync["strategy"]["max-parallel"], 1)
+        self.assertFalse(sync["strategy"]["fail-fast"])
+        self.assertNotIn("ACR_PASSWORD", str(mirror["jobs"]["plan"]))
         self.assertIn("conclusion == 'success'", sync["if"])
         self.assertIn("github.ref == 'refs/heads/master'", sync["if"])
         self.assertEqual(sync["concurrency"]["queue"], "max")

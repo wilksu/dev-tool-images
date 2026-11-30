@@ -13,7 +13,7 @@ import sys
 import zipfile
 
 from github_api import GitHub
-from image_config import ROOT, load_catalog
+from image_config import ROOT, load_catalog, write_github_output
 from mirror_acr import SECRET_NAMES, Image, read_images, run_requests, select_images
 from release_records import to_request, validate_record
 
@@ -96,9 +96,18 @@ def plan(github: GitHub, event_name: str, event: dict, selection: str = "") -> l
     return select_requests(requests, selection)
 
 
+def batches(images: list[Image], size: int = 4) -> dict:
+    images = select_images(images)
+    return {"include": [{"group": number // size + 1,
+                         "sources": [image.source for image in images[number:number + size]]}
+                        for number in range(0, len(images), size)]}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="validate local intents without credentials or network")
+    parser.add_argument("--plan", action="store_true", help="emit bounded source groups; no registry credentials required")
+    parser.add_argument("--batch-json", help="run only the trusted planner's source group")
     args = parser.parse_args()
     if args.check:
         requests = select_requests(external_requests())
@@ -107,9 +116,21 @@ def main() -> int:
     catalog = load_catalog()
     if os.environ["GITHUB_REPOSITORY"] != catalog["source_repository"] or os.environ["GITHUB_REF"] != "refs/heads/master":
         raise ValueError("ACR delivery requires the canonical default branch")
-    event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    requests = plan(GitHub(catalog["source_repository"]), os.environ["GITHUB_EVENT_NAME"], event,
-                    os.environ.get("MIRROR_IMAGES", ""))
+    if args.batch_json is not None:
+        values = json.loads(args.batch_json)
+        if not isinstance(values, list) or not 1 <= len(values) <= 4 or any(not isinstance(v, str) for v in values):
+            raise ValueError("invalid delivery group")
+        requests = [Image(source) for source in values]
+    else:
+        event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        requests = plan(GitHub(catalog["source_repository"]), os.environ["GITHUB_EVENT_NAME"], event,
+                        os.environ.get("MIRROR_IMAGES", ""))
+    if args.plan:
+        matrix = batches(requests)
+        write_github_output("matrix", json.dumps(matrix, separators=(",", ":")))
+        write_github_output("has_sources", str(bool(requests)).lower())
+        print(f"Planned {len(requests)} sources in {len(matrix['include'])} serial groups")
+        return 0
     return run_requests(requests, status_only=os.environ.get("MIRROR_STATUS_ONLY") == "true",
                         report_path=pathlib.Path(os.environ["RUNNER_TEMP"]) / "acr-results.json")
 
