@@ -106,12 +106,12 @@ class RecordTests(unittest.TestCase):
     def test_groups_cover_each_source_once_and_bound_job_size(self):
         sources = external_requests()
         groups = batches(sources)["include"]
-        self.assertEqual(len(groups), 13)
+        self.assertEqual(len(groups), 15)
         self.assertTrue(all(1 <= len(g["sources"]) <= 4 for g in groups))
         self.assertEqual([s for group in groups for s in group["sources"]], [s.source for s in sources])
-    def test_source_list_preserves_all_52_sources(self):
+    def test_source_list_contains_all_59_sources(self):
         images = external_requests()
-        self.assertEqual(len(images), 52)
+        self.assertEqual(len(images), 59)
         self.assertEqual(sum(i.source.startswith("ghcr.io/wilksu/dev-tool-images/") for i in images), 4)
 
     def test_generated_record_is_source_identity_only(self):
@@ -152,13 +152,13 @@ class PassiveDeliveryTests(unittest.TestCase):
                                                        {"id": 200, "status": "in_progress"},
                                                        {"id": 300, "status": "pending"}]}
         github.pages.return_value = []
-        self.assertEqual(len(plan(github, "schedule", {}, run_id=200)), 52)
+        self.assertEqual(len(plan(github, "schedule", {}, run_id=200)), 59)
         github.json.assert_called()
 
     def test_manual_intent_is_not_suppressed_by_scheduled_overlap_rule(self):
         github = Mock()
         github.pages.return_value = []
-        self.assertEqual(len(plan(github, "workflow_dispatch", {}, run_id=200)), 52)
+        self.assertEqual(len(plan(github, "workflow_dispatch", {}, run_id=200)), 59)
         github.json.assert_not_called()
 
     def github(self):

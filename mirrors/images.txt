@@ -49,6 +49,13 @@ docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269b
 gcr.io/projectsigstore/cosign:v2.4.1@sha256:b03690aa52bfe94054187142fba24dc54137650682810633901767d8a3e15b31  # deploy/release-evidence-policy.json
 docker.io/anchore/syft:v1.26.1@sha256:a29957b223c67ee0503018d9228e74495903b0c6290f9bc6d74d1501680fef85  # deploy/release-evidence-policy.json
 docker.io/aquasec/trivy:0.58.2@sha256:665030f4d33a82c1e8d9d5e0453365842236723c1ee5cc3becca698268e66a56  # deploy/release-evidence-policy.json
+gcr.io/knative-releases/knative.dev/serving/cmd/activator@sha256:986b7623548a759d9736e59512f1fceee7beb3cd5c39093b95d17d77f818308a
+gcr.io/knative-releases/knative.dev/serving/cmd/autoscaler@sha256:0fcd0d222ea7a8c6628136cd516e7ff1f4cab5a736445abdfd6a9ebc004b8dff
+gcr.io/knative-releases/knative.dev/serving/cmd/controller@sha256:9bf7db638f617e2d8086919cece028bb6b7598449039bc8eb4018cc599c324c4
+gcr.io/knative-releases/knative.dev/serving/cmd/webhook@sha256:7cc4b7bc704086497cf2b5733e20856f6e2d8c95822212d1e06f1fb8697c9a08
+gcr.io/knative-releases/knative.dev/serving/cmd/queue@sha256:acbd28666cc7eef7f9a3ed2495fb6d9e8fac1180b35a9f22246e3bb69c87a891
+gcr.io/knative-releases/knative.dev/net-kourier/cmd/kourier@sha256:d1d80326bb9d51b6036c00193dcc3b6465e259eb570adb76fbad24e2f9a07df5
+docker.io/envoyproxy/envoy@sha256:7765ad61185fca9c9a770c9e2cad640d085d708ae9c22f3741345e88331472a4
 ghcr.io/wilksu/dev-tool-images/go-contract-tools@sha256:25803f45c9e1b5ede2339acb0702050594d91dbbdbd66ea6b62a803572877071  # Historical published go-contract-tools
 ghcr.io/wilksu/dev-tool-images/playwright-client-tools@sha256:f00af1754b48acf3ea5a31b6333a142eb5ef96c8f0db411fc33c7487b8dfb0e8  # Historical published playwright-client-tools
 ghcr.io/wilksu/dev-tool-images/android-go-tools@sha256:2230ede1186ff469223cc00dc2f8eeec88f13cb96c51d6184e0979f5c832c37b  # Historical published android-go-tools

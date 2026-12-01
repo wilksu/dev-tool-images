@@ -181,8 +181,8 @@ index, or downstream snapshot lookup. Consumers derive the tag from an original
 manifest digest and pull layers from ACR.
 
 [`mirrors/images.txt`](mirrors/images.txt) has one public source reference per
-line, with optional comments. It contains the original 48 dependency sources
-and four historical tool-image sources; existing pinned digests are unchanged.
+line, with optional comments. It contains 55 dependency sources, including
+Knative Serving, Kourier and Envoy, and four historical tool-image sources.
 New owned releases enter automatically through Publish notifications and durable
 release discovery, without hand-maintaining target mappings or tool versions in
 this list. The old imported mapping archive has been removed.
