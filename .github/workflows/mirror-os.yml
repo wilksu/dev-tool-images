@@ -1,0 +1,43 @@
+name: Mirror OS image to ACR
+
+on:
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: 'Inspect upstream and ACR digest/signature without copying'
+        type: boolean
+        default: false
+  schedule:
+    # 10:30 Asia/Kuala_Lumpur (staggered after mirror-acr.yml at 01:23 UTC).
+    - cron: '30 2 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: ${{ inputs.check_only && 'Check' || 'Sync' }} bazzite-dx:stable
+    if: github.repository == 'wilksu/dev-tool-images' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    concurrency:
+      group: ${{ inputs.check_only && 'acr-os-status' || 'acr-os-delivery' }}
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - name: Check out trusted default-branch delivery code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install Skopeo and pinned Cosign
+        run: |
+          bash scripts/install_registry_tools.sh
+          bash scripts/install_cosign.sh
+      - name: Verify upstream signature, copy image and .sig to ACR, then promote tag
+        env:
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          OS_CHECK_ONLY: ${{ inputs.check_only }}
+        run: python3 -u scripts/mirror_os.py
