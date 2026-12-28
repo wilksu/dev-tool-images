@@ -186,6 +186,10 @@ class Tools:
             timeout=180,
             attempts=3,
         )
+        if result.returncode:
+            detail = self.redact(result.stderr.decode(errors="replace").strip())
+            if detail:
+                print(f"cosign verify failed for {reference}: {detail}", flush=True)
         return result.returncode == 0
 
     def copy_digest_and_signature(self, source_digest_ref: str, dest_tag_ref: str) -> None:
