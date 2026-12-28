@@ -7,25 +7,20 @@ on:
         description: 'Inspect upstream and ACR digest/signature without copying'
         type: boolean
         default: false
-      diagnose:
-        description: 'Probe single 15KB zstd blob upload modes against ACR'
-        type: boolean
-        default: false
-  schedule:
-    # 10:30 Asia/Kuala_Lumpur (staggered after mirror-acr.yml at 01:23 UTC).
-    - cron: '30 2 * * *'
+  # Schedule disabled: current ACR rejects zstd blobs (HTTP 403 BLOB_TYPE_INVALID).
+  # Re-enable after switching to a zstd-capable registry or gzip recompression.
 
 permissions:
   contents: read
 
 jobs:
   sync:
-    name: ${{ inputs.diagnose && 'Diagnose' || inputs.check_only && 'Check' || 'Sync' }} bazzite-dx:stable
+    name: ${{ inputs.check_only && 'Check' || 'Sync' }} bazzite-dx:stable
     if: github.repository == 'wilksu/dev-tool-images' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     concurrency:
-      group: ${{ (inputs.check_only || inputs.diagnose) && 'acr-os-status' || 'acr-os-delivery' }}
+      group: ${{ inputs.check_only && 'acr-os-status' || 'acr-os-delivery' }}
       queue: max
       cancel-in-progress: false
     steps:
@@ -34,128 +29,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Skopeo and pinned Cosign
-        if: ${{ !inputs.diagnose }}
         run: |
           bash scripts/install_registry_tools.sh
           bash scripts/install_cosign.sh
-      - name: Diagnose ACR zstd blob upload behavior
-        if: ${{ inputs.diagnose }}
-        env:
-          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
-          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-        run: |
-          python3 - <<'PY'
-          import base64, gzip, hashlib, io, json, os, re, urllib.error, urllib.parse, urllib.request
-
-          host = os.environ["ACR_REGISTRY"]
-          ns = os.environ["ACR_NAMESPACE"]
-          repo = f"{ns}/bazzite-dx"
-          user = os.environ["ACR_USERNAME"]
-          pw = os.environ["ACR_PASSWORD"]
-
-          def req(url, method="GET", data=None, headers=None):
-              r = urllib.request.Request(url, data=data, method=method, headers=headers or {})
-              try:
-                  with urllib.request.urlopen(r, timeout=30) as resp:
-                      return resp.status, dict(resp.headers), resp.read()
-              except urllib.error.HTTPError as e:
-                  return e.code, dict(e.headers), e.read()
-
-          # 1. Authenticate to ACR
-          code, hdrs, _ = req(f"https://{host}/v2/")
-          chal = hdrs.get("Www-Authenticate") or hdrs.get("WWW-Authenticate", "")
-          vals = dict(re.findall(r'(\w+)="([^"\r\n]*)"', chal))
-          turl = vals["realm"] + "?" + urllib.parse.urlencode({"service": vals["service"], "scope": f"repository:{repo}:pull,push"})
-          basic = base64.b64encode(f"{user}:{pw}".encode()).decode()
-          code, _, body = req(turl, headers={"Authorization": "Basic " + basic})
-          assert code == 200, f"token HTTP {code}"
-          token = json.loads(body)["token"]
-          auth = {"Authorization": "Bearer " + token}
-
-          # 2. Fetch the smallest real zstd layer (15 KB) from GHCR
-          _, _, gtok = req("https://ghcr.io/token?service=ghcr.io&scope=repository:ublue-os/bazzite-dx:pull")
-          gauth = {"Authorization": "Bearer " + json.loads(gtok)["token"]}
-          zstd_digest = "sha256:da0254b898a086db4cd8ce66365c0615c8b4f5303bdd47a6cb09a89e0541458d"
-          code, _, zblob = req(f"https://ghcr.io/v2/ublue-os/bazzite-dx/blobs/{zstd_digest}", headers=gauth)
-          print(f"Fetched GHCR zstd blob: HTTP {code}, len={len(zblob)}, sha256={hashlib.sha256(zblob).hexdigest()}")
-
-          # Also check HEAD on first 5 layers of bazzite-dx:stable to see if any landed in ACR
-          for d in [
-              "sha256:51fe5acb837a", "sha256:da0254b898a086db4cd8ce66365c0615c8b4f5303bdd47a6cb09a89e0541458d",
-              "sha256:eb4ff7fc5cf3996c8efd970fc52253a4ae1e5c70b195adf1b60aed9b2b72c543", # config json
-          ]:
-              if len(d) == 71:
-                  c, _, _ = req(f"https://{host}/v2/{repo}/blobs/{d}", method="HEAD", headers=auth)
-                  print(f"HEAD existing {d[:19]}: HTTP {c}")
-
-          def start_upload():
-              c, h, b = req(f"https://{host}/v2/{repo}/blobs/uploads/", method="POST", headers={**auth, "Content-Length": "0"})
-              loc = h.get("Location") or h.get("location")
-              if loc and loc.startswith("/"):
-                  loc = f"https://{host}{loc}"
-              print(f"POST /blobs/uploads/ -> HTTP {c}, has_location={bool(loc)}")
-              return loc
-
-          def test_single_put(label, blob, digest):
-              loc = start_upload()
-              sep = "&" if "?" in loc else "?"
-              c, h, b = req(f"{loc}{sep}digest={digest}", method="PUT", data=blob, headers={**auth, "Content-Type": "application/octet-stream", "Content-Length": str(len(blob))})
-              print(f"[{label}] monolithic PUT -> HTTP {c}, body={b.decode(errors='replace')[:300]}")
-
-          def test_patch_then_put(label, blob, digest):
-              loc = start_upload()
-              c, h, b = req(loc, method="PATCH", data=blob, headers={**auth, "Content-Type": "application/octet-stream", "Content-Length": str(len(blob))})
-              print(f"[{label}] PATCH (with Content-Length) -> HTTP {c}, body={b.decode(errors='replace')[:300]}")
-              if 200 <= c < 300:
-                  loc2 = h.get("Location") or h.get("location") or loc
-                  if loc2.startswith("/"):
-                      loc2 = f"https://{host}{loc2}"
-                  sep = "&" if "?" in loc2 else "?"
-                  c2, _, b2 = req(f"{loc2}{sep}digest={digest}", method="PUT", data=b"", headers={**auth, "Content-Length": "0"})
-                  print(f"[{label}] finalize PUT -> HTTP {c2}, body={b2.decode(errors='replace')[:300]}")
-
-          def test_chunked_patch(label, blob, digest):
-              import http.client
-              loc = start_upload()
-              u = urllib.parse.urlsplit(loc)
-              conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=30)
-              path = u.path + (f"?{u.query}" if u.query else "")
-              conn.putrequest("PATCH", path)
-              conn.putheader("Authorization", "Bearer " + token)
-              conn.putheader("Content-Type", "application/octet-stream")
-              conn.putheader("Transfer-Encoding", "chunked")
-              conn.endheaders()
-              conn.send(f"{len(blob):x}\r\n".encode() + blob + b"\r\n0\r\n\r\n")
-              resp = conn.getresponse()
-              print(f"[{label}] chunked PATCH -> HTTP {resp.status}, body={resp.read().decode(errors='replace')[:300]}")
-              conn.close()
-
-          def test_post_mount_or_monolithic_post(label, blob, digest):
-              c, h, b = req(f"https://{host}/v2/{repo}/blobs/uploads/?digest={digest}", method="POST", data=blob, headers={**auth, "Content-Type": "application/octet-stream", "Content-Length": str(len(blob))})
-              print(f"[{label}] single-request POST?digest -> HTTP {c}, body={b.decode(errors='replace')[:300]}")
-
-          test_single_put("zstd", zblob, zstd_digest)
-          test_patch_then_put("zstd", zblob, zstd_digest)
-          test_chunked_patch("zstd", zblob, zstd_digest)
-          test_post_mount_or_monolithic_post("zstd", zblob, zstd_digest)
-
-          # Check if gzip tiny blob works via chunked PATCH for comparison
-          # (using a tiny deterministic valid gzip stream)
-          buf = io.BytesIO()
-          with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-              gz.write(b"probe-test")
-          gzblob = buf.getvalue()
-          gzdigest = "sha256:" + hashlib.sha256(gzblob).hexdigest()
-          test_patch_then_put("gzip", gzblob, gzdigest)
-          test_chunked_patch("gzip", gzblob, gzdigest)
-          # Check if ACR accepts a valid zstd blob via HEAD after test
-          c, _, _ = req(f"https://{host}/v2/{repo}/blobs/{zstd_digest}", method="HEAD", headers=auth)
-          print(f"Final HEAD {zstd_digest[:19]}: HTTP {c}")
-          PY
       - name: Verify upstream signature, copy image and .sig to ACR, then promote tag
-        if: ${{ !inputs.diagnose }}
         env:
           ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
           ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
