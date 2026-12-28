@@ -193,15 +193,44 @@ class Tools:
         return result.returncode == 0
 
     def copy_digest_and_signature(self, source_digest_ref: str, dest_tag_ref: str) -> None:
-        # `--only=sig` copies the exact manifest by sha256-<hex> tag and its
-        # legacy `.sig` attachment tag(s), skipping SBOM/attestation artifacts
-        # that ACR may reject, and without advancing the mutable target tag yet.
-        result = self.run(
-            ["cosign", "copy", "-t", "40m", "--only=sig", source_digest_ref, dest_tag_ref],
+        # Copy the tiny legacy `.sig` tag first and the image manifest second
+        # using skopeo --preserve-digests (same transport used by mirror_acr.py).
+        # This avoids cosign's deprecated parallel copy, keeps exact digests and
+        # mediaTypes, and fails fast before transferring GBs if ACR rejects .sig.
+        src_repo, src_digest = source_digest_ref.split("@", 1)
+        dest_repo = dest_tag_ref.rsplit(":", 1)[0]
+        sig_tag = signature_tag(src_digest)
+        content_tag = src_digest.replace(":", "-", 1)
+
+        print(f"Step 1/2: copying signature tag {sig_tag}", flush=True)
+        sig_result = self.run(
+            [
+                "skopeo", "copy", "--preserve-digests", "--retry-times", "3",
+                "--src-no-creds",
+                "--dest-authfile", str(self.authfile),
+                f"docker://{src_repo}:{sig_tag}",
+                f"docker://{dest_repo}:{sig_tag}",
+            ],
+            timeout=300,
+            attempts=3,
+        )
+        self.require_success(sig_result, f"copy signature tag {sig_tag}")
+        print(f"Signature tag {sig_tag} copied", flush=True)
+
+        print(f"Step 2/2: copying image manifest {content_tag}", flush=True)
+        img_result = self.run(
+            [
+                "skopeo", "copy", "--all", "--preserve-digests", "--retry-times", "3",
+                "--src-no-creds",
+                "--dest-authfile", str(self.authfile),
+                f"docker://{source_digest_ref}",
+                f"docker://{dest_repo}:{content_tag}",
+            ],
             timeout=2500,
             attempts=2,
         )
-        self.require_success(result, "cosign copy --only=sig")
+        self.require_success(img_result, f"copy image manifest {content_tag}")
+        print(f"Image manifest {content_tag} copied", flush=True)
 
     def promote_tag(self, dest_digest_ref: str, dest_tag_ref: str) -> None:
         # Promote within the same ACR repository after verification passes so
