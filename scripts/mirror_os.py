@@ -197,8 +197,8 @@ class Tools:
         # legacy `.sig` attachment tag(s), skipping SBOM/attestation artifacts
         # that ACR may reject, and without advancing the mutable target tag yet.
         result = self.run(
-            ["cosign", "copy", "--only=sig", source_digest_ref, dest_tag_ref],
-            timeout=2400,
+            ["cosign", "copy", "-t", "40m", "--only=sig", source_digest_ref, dest_tag_ref],
+            timeout=2500,
             attempts=2,
         )
         self.require_success(result, "cosign copy --only=sig")
